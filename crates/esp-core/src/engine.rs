@@ -8,6 +8,7 @@
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::net::TcpListener;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -365,7 +366,9 @@ pub fn set_transfer_rate(port: u16, rate: &str) -> Result<()> {
     Ok(())
 }
 
-/// The mounts the daemon currently serves.
+/// The mounts the daemon serves, used to map a live mount point back to its `fs`. This is the
+/// daemon's registry, which can lag reality (see `is_mounted`); for "is it actually mounted" use
+/// `is_mounted` / `mounted_among`, not this.
 pub fn list_mounts(port: u16) -> Result<Vec<Mount>> {
     let reply = rc_at(port, "mount/listmounts", serde_json::json!({}))?;
     let arr = reply
@@ -382,6 +385,117 @@ pub fn list_mounts(port: u16) -> Result<Vec<Mount>> {
             })
         })
         .collect())
+}
+
+/// Is `point` actually mounted right now? Single source of truth for the Mounts UI.
+///
+/// Two earlier approaches each failed one way. Trusting the daemon's `listmounts` over-reports: a
+/// busy unmount falls back to a lazy `fusermount -uz` detach, and rclone keeps its `liveMounts`
+/// entry until the last handle closes, so a just-unmounted row never flips. Filtering by the raw
+/// text of `/proc/self/mounts` under-reports: the daemon echoes the path we passed
+/// (`/home/<user>/...`) while the kernel records the symlink-resolved path (`/var/home/<user>/...`
+/// on Fedora Atomic / Bazzite), so a live mount string-mismatches and shows as unmounted.
+///
+/// This asks the OS what is mounted (`os_mount_points`, hang-safe: it reads the kernel's mount
+/// table as data, never stat-ing a possibly-wedged mount) and compares by canonical path, resolving
+/// symlinks on our side to match the kernel's. On a platform with no supported mechanism it falls
+/// back to the daemon's registry compared as the daemon reports it (today's baseline), so an
+/// unsupported OS is never worse than before, never "everything shows unmounted".
+pub fn is_mounted(port: u16, point: &Path) -> bool {
+    match os_mount_points() {
+        Some(kernel) => kernel.contains(&canonical_mountpoint(point)),
+        None => list_mounts(port)
+            .map(|ms| ms.iter().any(|m| Path::new(&m.mount_point) == point))
+            .unwrap_or(false),
+    }
+}
+
+/// Which of `points` are actually mounted now, keyed by the original path the caller passed (so the
+/// UI can test membership against its own `point_for(name)`). Batches `is_mounted` so the mount
+/// table is read once per refresh, not once per remote.
+pub fn mounted_among(port: u16, points: &[PathBuf]) -> std::collections::HashSet<PathBuf> {
+    match os_mount_points() {
+        Some(kernel) => points
+            .iter()
+            .filter(|p| kernel.contains(&canonical_mountpoint(p)))
+            .cloned()
+            .collect(),
+        None => {
+            let daemon: std::collections::HashSet<String> = list_mounts(port)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|m| m.mount_point)
+                .collect();
+            points
+                .iter()
+                .filter(|p| daemon.contains(p.to_string_lossy().as_ref()))
+                .cloned()
+                .collect()
+        }
+    }
+}
+
+/// Canonicalize a mount point without ever stat-ing the mount itself: resolve symlinks on the
+/// **parent** directory (a normal dir) and rejoin the leaf. This fixes the `/home -> /var/home`
+/// style mismatch while staying hang-safe, because a wedged FUSE mount (this project has a known
+/// Internxt large-dir freeze) must never be the thing that blocks a `realpath`. If the parent
+/// cannot be resolved (not created yet), fall back to the path as given.
+fn canonical_mountpoint(point: &Path) -> PathBuf {
+    match (point.parent(), point.file_name()) {
+        (Some(parent), Some(leaf)) => std::fs::canonicalize(parent)
+            .map(|cp| cp.join(leaf))
+            .unwrap_or_else(|_| point.to_path_buf()),
+        _ => point.to_path_buf(),
+    }
+}
+
+/// The set of mount points the OS actually has right now, each as the kernel reports it (already
+/// symlink-resolved). `None` when this platform has no supported mechanism, so callers fall back to
+/// the daemon registry rather than to "nothing is mounted".
+///
+/// Linux reads `/proc/self/mounts` as plain text (no per-mount stat, so a wedged mount cannot hang
+/// the check). macOS (`getmntinfo`) and Windows (WinFsp) enumeration land in their own platform
+/// slices; the canonical comparison above is already portable, only this enumeration is not.
+#[cfg(target_os = "linux")]
+fn os_mount_points() -> Option<std::collections::HashSet<PathBuf>> {
+    let table = std::fs::read_to_string("/proc/self/mounts").ok()?;
+    Some(
+        table
+            .lines()
+            .filter_map(|line| line.split(' ').nth(1).map(unescape_mount_field))
+            .map(PathBuf::from)
+            .collect(),
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn os_mount_points() -> Option<std::collections::HashSet<PathBuf>> {
+    None
+}
+
+/// Decode the octal escapes the kernel uses in `/proc/self/mounts` fields (`\040` space, `\011`
+/// tab, `\012` newline, `\134` backslash), so a mount point with a space compares equal to the
+/// path we hand rclone.
+#[cfg(target_os = "linux")]
+fn unescape_mount_field(field: &str) -> String {
+    if !field.contains('\\') {
+        return field.to_string();
+    }
+    let bytes = field.as_bytes();
+    let mut out = String::with_capacity(field.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            if let Ok(code) = u8::from_str_radix(&field[i + 1..i + 4], 8) {
+                out.push(code as char);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
 }
 
 /// One file currently being transferred, from `core/stats`'s `transferring` array.
@@ -447,6 +561,100 @@ mod tests {
         assert!(std::path::Path::new(&point).is_dir());
         prepare_mountpoint(&point).expect("idempotent prepare");
         let _ = std::fs::remove_dir_all(std::path::Path::new(&point).parent().unwrap());
+    }
+
+    #[test]
+    fn canonical_mountpoint_resolves_symlinked_parent() {
+        // The reverted regression: `/home -> /var/home` made the daemon path and the kernel path
+        // differ. canonical_mountpoint must resolve the parent symlink so both sides match, while a
+        // missing parent falls back to the path as given.
+        let base = std::env::temp_dir().join(format!("esp-canon-{}", std::process::id()));
+        let real = base.join("real");
+        let link = base.join("link");
+        // The leaf's parent must exist for canonicalize to resolve it, so create real/Oortery and
+        // the link that stands in for `/home -> /var/home`.
+        std::fs::create_dir_all(real.join("Oortery")).expect("mk real/Oortery");
+        let _ = std::fs::remove_file(&link);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+        // A point under the symlink resolves to the real path (parent symlink resolved, leaf kept).
+        let got = canonical_mountpoint(&link.join("Oortery").join("r2"));
+        let want = std::fs::canonicalize(&real)
+            .unwrap()
+            .join("Oortery")
+            .join("r2");
+        assert_eq!(
+            got, want,
+            "symlinked parent should resolve to the real path"
+        );
+
+        // A path whose parent does not exist falls back to itself, never panics.
+        let missing = base.join("nope").join("leaf");
+        assert_eq!(canonical_mountpoint(&missing), missing);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // Behavior lock for the Mounts page: a real local FUSE mount made through a symlinked parent must
+    // read as MOUNTED (the reverted regression showed it as unmounted), and after a busy unmount that
+    // falls back to a lazy detach it must read as UNMOUNTED (the original bug kept it showing mounted).
+    // Gated on rclone + a working FUSE mount; skips (does not fail) where either is unavailable.
+    #[test]
+    fn mount_state_tracks_reality_through_symlink_and_busy_unmount() {
+        if crate::rclone_path().is_none() {
+            eprintln!("rclone not installed; skipping");
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("esp-mountstate-{}", std::process::id()));
+        let src = base.join("src");
+        let realhome = base.join("realhome");
+        let link = base.join("home"); // link -> realhome, mimics /home -> /var/home
+        std::fs::create_dir_all(&src).expect("mk src");
+        std::fs::write(src.join("a.txt"), b"hello").expect("seed file");
+        std::fs::create_dir_all(&realhome).expect("mk realhome");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&realhome, &link).expect("symlink");
+        let point = link.join("Oortery").join("r2"); // the symlinked mount path the UI would use
+
+        let rcd = match Rcd::start() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("rcd did not start ({e}); skipping");
+                let _ = std::fs::remove_dir_all(&base);
+                return;
+            }
+        };
+        let point_s = point.to_string_lossy().into_owned();
+        if let Err(e) = mount(rcd.port(), src.to_string_lossy().as_ref(), &point_s) {
+            eprintln!("local FUSE mount unavailable ({e}); skipping");
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        // Give the kernel a moment to register the mount.
+        std::thread::sleep(Duration::from_millis(400));
+
+        // LOCK 1: a live mount through a symlinked parent reads as mounted.
+        assert!(
+            is_mounted(rcd.port(), &point),
+            "live mount through a symlinked parent must read as MOUNTED"
+        );
+
+        // Hold a handle open so the clean unmount fails busy and unmount() takes the lazy path.
+        let busy = std::fs::File::open(point.join("a.txt")).expect("open to hold busy");
+        let _ = unmount(rcd.port(), &point_s);
+        drop(busy);
+        std::thread::sleep(Duration::from_millis(400));
+
+        // LOCK 2: after the lazy detach the kernel has dropped it, so it reads as unmounted even
+        // though the daemon's listmounts may still carry a stale entry.
+        assert!(
+            !is_mounted(rcd.port(), &point),
+            "after a busy (lazy) unmount the mount must read as UNMOUNTED"
+        );
+
+        let _ = lazy_unmount(&point_s);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -5,7 +5,7 @@
 use crate::Ui;
 use adw::prelude::*;
 use gtk::glib;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 /// Build the Mounts page. Returns the page and the list to refresh.
@@ -57,16 +57,13 @@ pub fn auto_remount(ui: &Rc<Ui>) {
         return;
     }
     let existing = esp_core::list_remotes().unwrap_or_default();
-    let already: Vec<String> = ui
-        .rcd
-        .borrow()
-        .as_ref()
-        .and_then(|rcd| esp_core::list_mounts(rcd.port()).ok())
-        .map(|ms| ms.into_iter().map(|m| m.mount_point).collect())
-        .unwrap_or_default();
+    let port = ui.rcd.borrow().as_ref().map(|rcd| rcd.port());
     for name in remembered {
         let point = point_for(&name);
-        if existing.iter().any(|r| r.name == name) && !already.contains(&point) {
+        // Skip a remote already mounted (a second activation): ask the OS, not the daemon registry,
+        // so a stale listmounts entry does not make us re-mount a live point ("is not empty").
+        let already = port.is_some_and(|p| esp_core::is_mounted(p, Path::new(&point)));
+        if existing.iter().any(|r| r.name == name) && !already {
             mount(ui, &name);
         }
     }
@@ -97,18 +94,23 @@ pub fn refresh(ui: &Rc<Ui>) {
         return;
     }
 
-    // Which of our default mountpoints are live right now (daemon may not be running yet).
-    let mounted: Vec<String> = ui
+    // Which of our default mountpoints are live right now (daemon may not be running yet). Asks the
+    // OS what is actually mounted (canonical path compare), not the daemon's registry, so a lazily
+    // detached mount reads as unmounted and a symlinked HOME does not hide a live one.
+    let points: Vec<PathBuf> = remotes
+        .iter()
+        .map(|r| PathBuf::from(point_for(&r.name)))
+        .collect();
+    let mounted = ui
         .rcd
         .borrow()
         .as_ref()
-        .and_then(|rcd| esp_core::list_mounts(rcd.port()).ok())
-        .map(|ms| ms.into_iter().map(|m| m.mount_point).collect())
+        .map(|rcd| esp_core::mounted_among(rcd.port(), &points))
         .unwrap_or_default();
 
     for r in &remotes {
         let point = point_for(&r.name);
-        let is_mounted = mounted.contains(&point);
+        let is_mounted = mounted.contains(Path::new(&point));
 
         let row = adw::ActionRow::builder()
             .title(&r.name)
@@ -251,8 +253,7 @@ fn remove_now(ui: &Rc<Ui>, name: &str) {
         .rcd
         .borrow()
         .as_ref()
-        .and_then(|rcd| esp_core::list_mounts(rcd.port()).ok())
-        .map(|ms| ms.into_iter().any(|m| m.mount_point == point))
+        .map(|rcd| esp_core::is_mounted(rcd.port(), Path::new(&point)))
         .unwrap_or(false);
 
     if mounted {
