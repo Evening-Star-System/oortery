@@ -95,6 +95,43 @@ fn read_api_key(home: &Path) -> Result<String> {
 
 /// A running syncthing daemon the app talks to over loopback. Killed on drop, and reaped by the
 /// kernel (PR_SET_PDEATHSIG) if the app dies by signal.
+/// Run a `syncthing cli` subcommand against a daemon identified by its connection params, rather
+/// than through a `&Syncthingd`. Standalone so a worker thread can call it with snapshotted params
+/// (see `Syncthingd::sample_params`), keeping engine subprocess calls off the UI thread.
+fn cli_at(port: u16, api_key: &str, home: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new("syncthing")
+        .arg("cli")
+        .args(args)
+        .env("STGUIADDRESS", format!("127.0.0.1:{port}"))
+        .env("STGUIAPIKEY", api_key)
+        .env("STHOMEDIR", home)
+        .output()
+        .with_context(|| format!("running `syncthing cli {}`", args.join(" ")))?;
+    if !out.status.success() {
+        bail!(
+            "syncthing cli {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Total bytes in plus out across all peer connections, sampled from snapshotted params so it can run
+/// on a worker thread. `Syncthingd::transfer_bytes_total` delegates here.
+pub fn transfer_bytes_total_at(port: u16, api_key: &str, home: &Path) -> Result<i64> {
+    let out = cli_at(port, api_key, home, &["show", "connections"])?;
+    let v: serde_json::Value = serde_json::from_str(&out).context("parsing connections totals")?;
+    let total = v.get("total");
+    let field = |k: &str| {
+        total
+            .and_then(|t| t.get(k))
+            .and_then(|n| n.as_i64())
+            .unwrap_or(0)
+    };
+    Ok(field("inBytesTotal") + field("outBytesTotal"))
+}
+
 pub struct Syncthingd {
     port: u16,
     api_key: String,
@@ -162,22 +199,14 @@ impl Syncthingd {
     /// Run a `syncthing cli` subcommand against this daemon. The API key and address go via env
     /// (never argv), so they do not appear in a process listing.
     fn cli(&self, args: &[&str]) -> Result<String> {
-        let out = Command::new("syncthing")
-            .arg("cli")
-            .args(args)
-            .env("STGUIADDRESS", format!("127.0.0.1:{}", self.port))
-            .env("STGUIAPIKEY", &self.api_key)
-            .env("STHOMEDIR", &self.home)
-            .output()
-            .with_context(|| format!("running `syncthing cli {}`", args.join(" ")))?;
-        if !out.status.success() {
-            bail!(
-                "syncthing cli {} failed: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        cli_at(self.port, &self.api_key, &self.home, args)
+    }
+
+    /// The plain, `Send` parameters a worker thread needs to sample this daemon off the UI thread
+    /// (see `transfer_bytes_total_at`): the loopback port, the API key, and the home dir. Snapshotted
+    /// on the main thread, used on the worker, so the non-`Send` daemon handle never has to cross.
+    pub fn sample_params(&self) -> (u16, String, PathBuf) {
+        (self.port, self.api_key.clone(), self.home.clone())
     }
 
     fn await_ready(&self) -> Result<()> {
@@ -279,17 +308,7 @@ impl Syncthingd {
     /// poll diffs this between samples to show a live P2P throughput, so device-to-device sync is
     /// visible alongside cloud transfers.
     pub fn transfer_bytes_total(&self) -> Result<i64> {
-        let out = self.cli(&["show", "connections"])?;
-        let v: serde_json::Value =
-            serde_json::from_str(&out).context("parsing connections totals")?;
-        let total = v.get("total");
-        let field = |k: &str| {
-            total
-                .and_then(|t| t.get(k))
-                .and_then(|n| n.as_i64())
-                .unwrap_or(0)
-        };
-        Ok(field("inBytesTotal") + field("outBytesTotal"))
+        transfer_bytes_total_at(self.port, &self.api_key, &self.home)
     }
 
     /// The device IDs we are currently connected to (from `show connections`), so the UI can show a
