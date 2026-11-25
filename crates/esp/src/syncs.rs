@@ -196,6 +196,7 @@ fn job_row(ui: &Rc<Ui>, job: Job) -> adw::ActionRow {
                     jobs.retain(|j| j.id != id2);
                     let _ = esp_core::save_jobs(&jobs);
                     refresh(&ui2);
+                    rearm_live(&ui2, false);
                 }
             });
         });
@@ -435,10 +436,23 @@ fn present_preflight(ui: &Rc<Ui>, job: &Job) {
 /// Run a job from the scheduler, with no row to drive. Starts it on the daemon and reports the
 /// outcome by toast; the Activity page shows live progress. Keeps the active-sync count honest.
 pub(crate) fn run_detached(ui: &Rc<Ui>, job: &Job) {
+    // Never overlap a detached run with itself: a slow scheduled job on its next tick, or a live job
+    // re-triggered while still running, is skipped until the current run finishes. The guard is
+    // cleared on completion (or on the early-return paths below).
+    if !ui.running_jobs.borrow_mut().insert(job.id.clone()) {
+        return;
+    }
+    let clear_guard = {
+        let (ui_g, id_g) = (ui.clone(), job.id.clone());
+        move || {
+            ui_g.running_jobs.borrow_mut().remove(&id_g);
+        }
+    };
     let rcd = match ui.ensure_rcd() {
         Ok(r) => r,
         Err(e) => {
             ui.toast(&format!("Scheduled sync could not start the engine: {e}"));
+            clear_guard();
             return;
         }
     };
@@ -453,6 +467,7 @@ pub(crate) fn run_detached(ui: &Rc<Ui>, job: &Job) {
                 "Scheduled sync '{}' could not start: {e}",
                 job.name
             ));
+            clear_guard();
             return;
         }
     };
@@ -463,10 +478,12 @@ pub(crate) fn run_detached(ui: &Rc<Ui>, job: &Job) {
     let (ui_p, name, job_id, group_p) = (ui.clone(), job.name.clone(), job.id.clone(), group);
     glib::timeout_add_local(Duration::from_millis(400), move || {
         let Some(rcd) = ui_p.rcd.borrow().as_ref().cloned() else {
+            ui_p.running_jobs.borrow_mut().remove(&job_id);
             return glib::ControlFlow::Break;
         };
         match rcd.job_status(jobid) {
             Ok(st) if st.finished => {
+                ui_p.running_jobs.borrow_mut().remove(&job_id);
                 let left = ui_p.active_syncs.get().saturating_sub(1);
                 ui_p.active_syncs.set(left);
                 ui_p.refresh_active_count();
@@ -482,8 +499,72 @@ pub(crate) fn run_detached(ui: &Rc<Ui>, job: &Job) {
                 glib::ControlFlow::Break
             }
             Ok(_) => glib::ControlFlow::Continue,
-            Err(_) => glib::ControlFlow::Break,
+            Err(_) => {
+                ui_p.running_jobs.borrow_mut().remove(&job_id);
+                glib::ControlFlow::Break
+            }
         }
+    });
+}
+
+/// (Re)build the live-sync watcher from the current Live jobs that have a local source, and arm the
+/// receiver the poll drains. Called at startup and whenever jobs change. In portable mode nothing is
+/// armed (auto-run is deliberately disabled there). When `catch_up` is true, each live job is run
+/// once now, to cover edits made while the app was closed.
+pub(crate) fn rearm_live(ui: &Rc<Ui>, catch_up: bool) {
+    // Drop any existing watcher first (stops its threads) before building the new one. (Portable
+    // mode never produces Live jobs: import_bundle resets every schedule to Manual, so there is
+    // nothing to arm there.)
+    *ui.live_watcher.borrow_mut() = None;
+    *ui.live_rx.borrow_mut() = None;
+    let jobs = esp_core::load_jobs().unwrap_or_default();
+    let live: Vec<Job> = jobs
+        .into_iter()
+        .filter(|j| j.schedule.is_live() && j.src.remote.is_none() && !j.src.path.is_empty())
+        .collect();
+    if live.is_empty() {
+        return;
+    }
+    let watched: Vec<(String, std::path::PathBuf)> = live
+        .iter()
+        .map(|j| (j.id.clone(), std::path::PathBuf::from(&j.src.path)))
+        .collect();
+    match esp_core::watch::start(watched) {
+        Ok((watcher, rx)) => {
+            *ui.live_watcher.borrow_mut() = Some(watcher);
+            *ui.live_rx.borrow_mut() = Some(rx);
+        }
+        Err(e) => esp_core::diag::info(format!("Live-sync watcher could not start: {e}")),
+    }
+    if catch_up {
+        for j in &live {
+            run_detached(ui, j);
+        }
+    }
+}
+
+/// Start the single, app-lifetime poll that drains the live watcher's channel and runs the changed
+/// job (debounced + non-overlapping via run_detached). One timer serves whatever watcher is armed.
+pub(crate) fn start_live_poll(ui: &Rc<Ui>) {
+    let ui = ui.clone();
+    glib::timeout_add_local(Duration::from_millis(500), move || {
+        // Collect the ids that fired this tick without holding the borrow across run_detached.
+        let mut fired: Vec<String> = Vec::new();
+        if let Some(rx) = ui.live_rx.borrow().as_ref() {
+            while let Ok(id) = rx.try_recv() {
+                fired.push(id);
+            }
+        }
+        for id in fired {
+            if let Some(job) = esp_core::load_jobs()
+                .unwrap_or_default()
+                .into_iter()
+                .find(|j| j.id == id)
+            {
+                run_detached(&ui, &job);
+            }
+        }
+        glib::ControlFlow::Continue
     });
 }
 
@@ -581,7 +662,7 @@ pub fn present_new(ui: &Rc<Ui>, edit: Option<Job>) {
         .as_ref()
         .map(|j| (j.schedule, j.at))
         .unwrap_or((esp_core::Schedule::Manual, None));
-    let (gwhen, sched_read) = schedule_picker(init_sched, init_at);
+    let (gwhen, sched_read) = schedule_picker(init_sched, init_at, true);
     prefs.add(&gwhen);
 
     // Prefill when editing an existing job.
@@ -631,6 +712,11 @@ pub fn present_new(ui: &Rc<Ui>, edit: Option<Job>) {
             SyncMode::Copy
         };
         let (schedule, at) = sched_read();
+        // Live sync watches a local folder, so it only makes sense with a source on this computer.
+        if schedule.is_live() && src.remote.is_some() {
+            ui2.toast("Live sync needs a folder on this computer as the Source.");
+            return;
+        }
         let mut jobs = esp_core::load_jobs().unwrap_or_default();
         let id = match &edit_id {
             Some(id) => id.clone(),
@@ -654,6 +740,8 @@ pub fn present_new(ui: &Rc<Ui>, edit: Option<Job>) {
             Ok(()) => {
                 dlg2.close();
                 refresh(&ui2);
+                // A Live job's watcher must reflect the new/edited job set.
+                rearm_live(&ui2, false);
                 ui2.toast(&format!("Saved {name}"));
                 crate::prefs::nudge_run_on_time(&ui2, schedule);
             }
@@ -727,33 +815,36 @@ pub(crate) fn wire_browse(
     });
 }
 
-/// The combo index for a schedule (position in `Schedule::ALL`). Shared by both dialogs.
-pub(crate) fn sched_index(s: esp_core::Schedule) -> u32 {
-    esp_core::Schedule::ALL
-        .iter()
-        .position(|&x| x == s)
-        .unwrap_or(0) as u32
-}
-
 /// Reads the current schedule choice (cadence and optional pinned time) from a schedule picker.
 pub(crate) type ScheduleRead = Rc<dyn Fn() -> (esp_core::Schedule, Option<esp_core::DayTime>)>;
 
 /// A schedule picker for the New-sync / New-backup dialogs: the cadence chooser, plus a time of day
 /// (and a weekday for Weekly) that appear only when Daily or Weekly is chosen. Returns the group to
 /// drop into a dialog and a reader for the current choice. Shared by both dialogs.
+///
+/// `allow_live` adds the event-driven "Live" option (syncs only); it is gated to a local source at
+/// save time, since only a local folder can be watched.
 pub(crate) fn schedule_picker(
     initial: esp_core::Schedule,
     at: Option<esp_core::DayTime>,
+    allow_live: bool,
 ) -> (adw::PreferencesGroup, ScheduleRead) {
     use esp_core::{DayTime, Schedule};
+    // Options in display order. Live goes first when offered, so the live-sync choice is the top one.
+    let mut opts: Vec<Schedule> = Vec::new();
+    if allow_live {
+        opts.push(Schedule::Live);
+    }
+    opts.extend(Schedule::ALL);
+    let opts = Rc::new(opts);
     let group = adw::PreferencesGroup::builder().title("Schedule").build();
-    let labels: Vec<&str> = Schedule::ALL.iter().map(|s| s.label()).collect();
+    let labels: Vec<&str> = opts.iter().map(|s| s.label()).collect();
     let combo = adw::ComboRow::builder()
         .title("Run automatically")
         .subtitle("Runs while Oortery is open.")
         .model(&gtk::StringList::new(&labels))
         .build();
-    combo.set_selected(sched_index(initial));
+    combo.set_selected(opts.iter().position(|&x| x == initial).unwrap_or(0) as u32);
     group.add(&combo);
 
     const DAYS: [&str; 7] = [
@@ -798,18 +889,24 @@ pub(crate) fn schedule_picker(
         }
     };
     vis(initial);
+    let opts_v = opts.clone();
     combo.connect_selected_notify(move |c| {
-        let s = *Schedule::ALL
+        let s = *opts_v
             .get(c.selected() as usize)
             .unwrap_or(&Schedule::Manual);
         vis(s);
     });
 
     let read: ScheduleRead = {
-        let (combo, weekday, hour, minute) =
-            (combo.clone(), weekday.clone(), hour.clone(), minute.clone());
+        let (combo, weekday, hour, minute, opts) = (
+            combo.clone(),
+            weekday.clone(),
+            hour.clone(),
+            minute.clone(),
+            opts.clone(),
+        );
         Rc::new(move || {
-            let s = *Schedule::ALL
+            let s = *opts
                 .get(combo.selected() as usize)
                 .unwrap_or(&Schedule::Manual);
             let at = match s {

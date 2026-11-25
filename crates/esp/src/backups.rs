@@ -533,7 +533,7 @@ pub fn present_new(ui: &Rc<Ui>, edit: Option<BackupJob>) {
         .as_ref()
         .map(|j| (j.schedule, j.at))
         .unwrap_or((esp_core::Schedule::Manual, None));
-    let (gwhen, sched_read) = syncs::schedule_picker(init_sched, init_at);
+    let (gwhen, sched_read) = syncs::schedule_picker(init_sched, init_at, false);
     prefs.add(&gwhen);
 
     // Prefill when editing an existing backup (the password stays in its file, not shown).

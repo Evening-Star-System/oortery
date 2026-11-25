@@ -68,6 +68,12 @@ pub struct Ui {
     pub active_syncs: Rc<Cell<usize>>,
     /// Monotonic counter so each run gets a fresh stats group.
     pub run_seq: Cell<u64>,
+    /// Live-sync filesystem watcher (watches Live jobs' local sources), rebuilt when jobs change.
+    pub live_watcher: RefCell<Option<esp_core::watch::LiveWatcher>>,
+    /// Receiver the live watcher emits changed job ids on; drained by a glib poll.
+    pub live_rx: RefCell<Option<std::sync::mpsc::Receiver<String>>>,
+    /// Job ids with a detached (scheduled or live) run in flight, so a run never overlaps itself.
+    pub running_jobs: RefCell<std::collections::HashSet<String>>,
 }
 
 impl Ui {
@@ -820,6 +826,9 @@ fn build_ui(app: &adw::Application) {
         peers_started: Cell::new(false),
         active_syncs: Rc::new(Cell::new(0)),
         run_seq: Cell::new(0),
+        live_watcher: RefCell::new(None),
+        live_rx: RefCell::new(None),
+        running_jobs: RefCell::new(std::collections::HashSet::new()),
     });
     // Reveal the app: show the real content and start reading data / scheduled work. Deferred
     // behind the lock screen when an app-lock password is set, so nothing runs while locked.
@@ -833,6 +842,10 @@ fn build_ui(app: &adw::Application) {
             backups::refresh(&ui_r);
             activity::start_polling(&ui_r);
             start_scheduler(&ui_r);
+            // Live sync: one poll drains the watcher's channel for the app's lifetime, and the first
+            // arm runs each Live job once to catch edits made while the app was closed.
+            syncs::start_live_poll(&ui_r);
+            syncs::rearm_live(&ui_r, true);
             // If the loads above set a damaged settings file aside, tell the user once rather than
             // letting their syncs/backups vanish silently.
             if esp_core::took_corrupt_recovery() {
