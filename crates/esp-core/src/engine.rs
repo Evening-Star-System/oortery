@@ -523,21 +523,24 @@ fn unescape_mount_field(field: &str) -> String {
     if !field.contains('\\') {
         return field.to_string();
     }
+    // Decode at the BYTE level, then interpret the result as UTF-8. Pushing each byte `as char`
+    // would mangle a multi-byte UTF-8 path (a continuation byte becomes a Latin-1 codepoint); here a
+    // path with both an escape and a non-ASCII component round-trips correctly.
     let bytes = field.as_bytes();
-    let mut out = String::with_capacity(field.len());
+    let mut out: Vec<u8> = Vec::with_capacity(field.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 3 < bytes.len() {
             if let Ok(code) = u8::from_str_radix(&field[i + 1..i + 4], 8) {
-                out.push(code as char);
+                out.push(code);
                 i += 4;
                 continue;
             }
         }
-        out.push(bytes[i] as char);
+        out.push(bytes[i]);
         i += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Which way a transfer is going, so the UI can show a directionally-correct icon.

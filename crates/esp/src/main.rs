@@ -74,6 +74,9 @@ pub struct Ui {
     pub live_rx: RefCell<Option<std::sync::mpsc::Receiver<String>>>,
     /// Job ids with a detached (scheduled or live) run in flight, so a run never overlaps itself.
     pub running_jobs: RefCell<std::collections::HashSet<String>>,
+    /// Number of backups currently running, so the Backups list is only rebuilt when idle (rebuilding
+    /// a running backup's row would re-enable its Run button and allow a duplicate restic run).
+    pub active_backups: Cell<usize>,
 }
 
 impl Ui {
@@ -829,6 +832,7 @@ fn build_ui(app: &adw::Application) {
         live_watcher: RefCell::new(None),
         live_rx: RefCell::new(None),
         running_jobs: RefCell::new(std::collections::HashSet::new()),
+        active_backups: Cell::new(0),
     });
     // Reveal the app: show the real content and start reading data / scheduled work. Deferred
     // behind the lock screen when an app-lock password is set, so nothing runs while locked.

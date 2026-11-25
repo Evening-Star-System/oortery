@@ -111,6 +111,15 @@ pub fn refresh(ui: &Rc<Ui>) {
     }
 }
 
+/// Refresh the Backups list only when no backup is running, so rebuilding the rows (to update a
+/// status badge) never re-enables the Run button on a backup that is still running, which would let
+/// a second restic run hit the repo lock. Badges for a job still running update once it finishes.
+fn refresh_if_idle(ui: &Rc<Ui>) {
+    if ui.active_backups.get() == 0 {
+        refresh(ui);
+    }
+}
+
 fn job_row(ui: &Rc<Ui>, job: BackupJob) -> adw::ActionRow {
     let repo = job.repo.display();
     let src = job.sources.first().cloned().unwrap_or_default();
@@ -217,6 +226,7 @@ fn run_backup(
     bar.set_visible(true);
     bar.set_fraction(0.0);
     row.set_subtitle("Backing up...");
+    ui.active_backups.set(ui.active_backups.get() + 1);
 
     let (tx, rx) = async_channel::unbounded::<Msg>();
     let job_t = job.clone();
@@ -251,6 +261,8 @@ fn run_backup(
                     run_p.set_sensitive(true);
                     bar_p.set_visible(false);
                     row_p.set_subtitle(&base);
+                    ui_p.active_backups
+                        .set(ui_p.active_backups.get().saturating_sub(1));
                     esp_core::runlog::record_outcome("backup", &job_id, res.is_ok());
                     match res {
                         Ok(_) => {
@@ -260,7 +272,7 @@ fn run_backup(
                         }
                         Err(e) => ui_p.toast(&format!("{name} backup failed: {e}")),
                     }
-                    refresh(&ui_p);
+                    refresh_if_idle(&ui_p);
                     break;
                 }
             }
@@ -288,7 +300,7 @@ fn verify_backup(ui: &Rc<Ui>, job: &BackupJob) {
                     "\u{201c}{name}\u{201d} integrity check FAILED: {e}"
                 )),
             }
-            refresh(&ui_p);
+            refresh_if_idle(&ui_p);
         }
     });
 }
@@ -296,6 +308,7 @@ fn verify_backup(ui: &Rc<Ui>, job: &BackupJob) {
 /// Run a backup from the scheduler, with no row to drive. Reports the outcome by toast.
 pub(crate) fn run_detached(ui: &Rc<Ui>, job: &BackupJob) {
     ui.toast(&format!("Scheduled backup '{}' started", job.name));
+    ui.active_backups.set(ui.active_backups.get() + 1);
     let (tx, rx) = async_channel::unbounded::<Msg>();
     let job_t = job.clone();
     std::thread::spawn(move || {
@@ -308,6 +321,8 @@ pub(crate) fn run_detached(ui: &Rc<Ui>, job: &BackupJob) {
     glib::spawn_future_local(async move {
         while let Ok(msg) = rx.recv().await {
             if let Msg::Done(res) = msg {
+                ui_p.active_backups
+                    .set(ui_p.active_backups.get().saturating_sub(1));
                 esp_core::runlog::record_outcome("backup", &job_id, res.is_ok());
                 match res {
                     Ok(_) => {
@@ -316,7 +331,7 @@ pub(crate) fn run_detached(ui: &Rc<Ui>, job: &BackupJob) {
                     }
                     Err(e) => ui_p.toast(&format!("Scheduled '{name}' backup failed: {e}")),
                 }
-                refresh(&ui_p);
+                refresh_if_idle(&ui_p);
                 break;
             }
         }

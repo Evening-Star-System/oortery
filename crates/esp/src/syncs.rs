@@ -348,21 +348,23 @@ fn run_job(
 
         match rcd.job_status(jobid) {
             Ok(st) if st.finished => {
-                if paused_p.get() {
-                    // The user paused this upload; it is not a failure. Resume by running again.
-                    done(format!("{name} paused - click play to resume"));
-                    run_p.set_tooltip_text(Some("Resume this sync"));
-                } else if st.success {
+                // Check success first: if the job actually completed, report that even if the user
+                // clicked Pause in the brief window before this poll saw it finish.
+                if st.success {
                     let _ = esp_core::runlog::record_success("sync", &job_id);
                     esp_core::runlog::record_outcome("sync", &job_id, true);
                     // Tally what this sync moved to safety for the "protected by Oortery" total.
                     let _ = esp_core::record_protected(stats.bytes.max(0) as u64);
                     done(format!("{name} finished"));
-                    refresh(&ui_p);
+                    refresh_if_idle(&ui_p);
+                } else if paused_p.get() {
+                    // The user paused this upload; it is not a failure. Resume by running again.
+                    done(format!("{name} paused - click play to resume"));
+                    run_p.set_tooltip_text(Some("Resume this sync"));
                 } else {
                     esp_core::runlog::record_outcome("sync", &job_id, false);
                     done(format!("{name} failed: {}", st.error));
-                    refresh(&ui_p);
+                    refresh_if_idle(&ui_p);
                 }
                 glib::ControlFlow::Break
             }
@@ -462,6 +464,17 @@ fn present_preflight(ui: &Rc<Ui>, job: &Job) {
     dialog.present(Some(&ui.window));
 }
 
+/// Refresh the Syncs list only when no sync is running, so rebuilding the rows (to update a status
+/// badge after a run) never tears down a DIFFERENT row whose job is mid-run. Rebuilding a running
+/// row would reset its Pause button and progress, orphan its poll, and let a second click start a
+/// duplicate run. When syncs are still in flight we skip the refresh; their badges update once the
+/// last one finishes (or on the next page build).
+fn refresh_if_idle(ui: &Rc<Ui>) {
+    if ui.active_syncs.get() == 0 {
+        refresh(ui);
+    }
+}
+
 /// Run a job from the scheduler, with no row to drive. Starts it on the daemon and reports the
 /// outcome by toast; the Activity page shows live progress. Keeps the active-sync count honest.
 pub(crate) fn run_detached(ui: &Rc<Ui>, job: &Job) {
@@ -526,7 +539,7 @@ pub(crate) fn run_detached(ui: &Rc<Ui>, job: &Job) {
                 } else {
                     ui_p.toast(&format!("Scheduled '{name}' failed: {}", st.error));
                 }
-                refresh(&ui_p);
+                refresh_if_idle(&ui_p);
                 glib::ControlFlow::Break
             }
             Ok(_) => glib::ControlFlow::Continue,
@@ -575,18 +588,31 @@ pub(crate) fn rearm_live(ui: &Rc<Ui>, catch_up: bool) {
 }
 
 /// Start the single, app-lifetime poll that drains the live watcher's channel and runs the changed
-/// job (debounced + non-overlapping via run_detached). One timer serves whatever watcher is armed.
+/// job. One timer serves whatever watcher is armed. An id that fires while its job is still running
+/// is NOT dropped (which would lose the most recent edit): it is held in `dirty` and retried once the
+/// run finishes, so "pushes edits as they happen" holds even across a long in-flight run.
 pub(crate) fn start_live_poll(ui: &Rc<Ui>) {
     let ui = ui.clone();
+    let dirty: Rc<RefCell<std::collections::HashSet<String>>> =
+        Rc::new(RefCell::new(std::collections::HashSet::new()));
     glib::timeout_add_local(Duration::from_millis(500), move || {
-        // Collect the ids that fired this tick without holding the borrow across run_detached.
-        let mut fired: Vec<String> = Vec::new();
+        // Every fired id becomes (or stays) dirty, so a burst during a run is remembered.
         if let Some(rx) = ui.live_rx.borrow().as_ref() {
             while let Ok(id) = rx.try_recv() {
-                fired.push(id);
+                dirty.borrow_mut().insert(id);
             }
         }
-        for id in fired {
+        // Run each dirty id whose job is not already running; leave the rest for a later tick.
+        let ready: Vec<String> = {
+            let d = dirty.borrow();
+            let running = ui.running_jobs.borrow();
+            d.iter()
+                .filter(|id| !running.contains(*id))
+                .cloned()
+                .collect()
+        };
+        for id in ready {
+            dirty.borrow_mut().remove(&id);
             if let Some(job) = esp_core::load_jobs()
                 .unwrap_or_default()
                 .into_iter()
