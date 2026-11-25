@@ -81,6 +81,48 @@ pub fn password_file(id: &str) -> Result<PathBuf> {
     Ok(config_dir()?.join(format!("backup-{id}.pw")))
 }
 
+/// Write a human-readable recovery sheet (backup name, where it is stored, and the password) to the
+/// user's Downloads folder, so a zero-knowledge backup has a durable, offline record the way a seed
+/// phrase does. Deliberately writes the secret in plaintext: it is a record the user chooses to keep.
+/// Returns the file path. The password itself is never logged.
+pub fn write_recovery_sheet(name: &str, repo: &str, key: &str) -> Result<PathBuf> {
+    let dir = downloads_dir();
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let safe: String = name
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .collect();
+    let safe = if safe.trim_matches('-').is_empty() {
+        "backup".to_string()
+    } else {
+        safe
+    };
+    let path = dir.join(format!("Oortery-Recovery-{safe}.txt"));
+    let body = format!(
+        "Oortery backup recovery sheet\n\
+         ------------------------------\n\n\
+         Backup:   {name}\n\
+         Stored:   {repo}\n\
+         Password: {key}\n\n\
+         Keep this somewhere safe and private. This password encrypts the backup.\n\
+         Without it the backup can never be read, and there is no reset or recovery.\n"
+    );
+    std::fs::write(&path, body).with_context(|| format!("writing {}", path.display()))?;
+    Ok(path)
+}
+
+/// The user's Downloads folder (`$HOME/Downloads`) if it exists, else `$HOME`, else the temp dir.
+fn downloads_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME") {
+        let dl = PathBuf::from(&home).join("Downloads");
+        if dl.is_dir() {
+            return dl;
+        }
+        return PathBuf::from(home);
+    }
+    std::env::temp_dir()
+}
+
 /// Store a job's repo password. Prefers the OS keyring; falls back to a 0600 file only where no
 /// keyring is available (headless/minimal systems). On a successful keyring store, any stale
 /// fallback file is removed so there is one source of truth, not a lingering plaintext copy.
@@ -367,6 +409,35 @@ pub fn restore(job: &BackupJob, snapshot_id: &str, target: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_sheet_writes_the_details_to_downloads() {
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_home = std::env::var_os("HOME");
+        let home = std::env::temp_dir().join(format!("oortery-sheet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("Downloads")).unwrap();
+        std::env::set_var("HOME", &home);
+
+        let path = write_recovery_sheet("My Photos", "/mnt/backups/photos", "ABCDE-12345").unwrap();
+        // Restore HOME so other tests that rely on it are unaffected.
+        match prev_home {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
+
+        assert!(
+            path.ends_with("Downloads/Oortery-Recovery-My-Photos.txt"),
+            "{path:?}"
+        );
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert!(body.contains("ABCDE-12345"), "{body}");
+        assert!(body.contains("/mnt/backups/photos"), "{body}");
+        assert!(body.contains("My Photos"), "{body}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn backup_snapshot_restore_roundtrip() {

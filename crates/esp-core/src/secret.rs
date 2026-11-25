@@ -10,6 +10,25 @@
 
 const SERVICE: &str = "app.eveningstar.Oortery";
 
+/// Generate a strong, writable recovery key for a new backup: 30 characters of unambiguous
+/// Crockford base32 (no 0/O, 1/I/L mix-ups), grouped in fives, for ~150 bits of entropy. Strong
+/// enough for a zero-knowledge repo, and legible enough to copy onto a recovery sheet by hand. The
+/// 32-char alphabet divides 256 evenly, so the byte-to-char mapping is unbiased.
+pub fn generate_recovery_key() -> String {
+    const ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let mut buf = [0u8; 30];
+    getrandom::getrandom(&mut buf).expect("getrandom for a backup recovery key");
+    let chars: Vec<u8> = buf
+        .iter()
+        .map(|b| ALPHABET[(*b as usize) % ALPHABET.len()])
+        .collect();
+    chars
+        .chunks(5)
+        .map(|c| String::from_utf8_lossy(c).into_owned())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
 fn entry(id: &str) -> Option<keyring::Entry> {
     keyring::Entry::new(SERVICE, id).ok()
 }
@@ -45,5 +64,26 @@ pub fn keyring_available() -> bool {
         true
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_key_is_strong_grouped_and_unambiguous() {
+        let k = generate_recovery_key();
+        // 30 chars in 6 groups of 5, dash-separated.
+        assert_eq!(k.len(), 30 + 5, "{k}");
+        assert_eq!(k.split('-').count(), 6, "{k}");
+        // Only the unambiguous alphabet + dashes (no 0/O or 1/I/L confusion).
+        assert!(
+            k.chars()
+                .all(|c| c == '-' || b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&(c as u8))),
+            "{k}"
+        );
+        // Practically never repeats.
+        assert_ne!(generate_recovery_key(), generate_recovery_key());
     }
 }

@@ -36,7 +36,7 @@ pub use autostart::{autostart_enabled, set_autostart};
 pub use backups::{
     check_repo, delete_password, init_repo, list_snapshots, load_backups, password_file,
     repo_password, restic_path, restore, run_backup, save_backups, save_password, unlock_repo,
-    BackupJob, BackupPhase, Snapshot,
+    write_recovery_sheet, BackupJob, BackupPhase, Snapshot,
 };
 pub use dashboard::{ago, summary, Health, Summary};
 pub use engine::{

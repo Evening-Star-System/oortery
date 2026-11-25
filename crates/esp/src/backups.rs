@@ -491,8 +491,8 @@ pub fn present_new(ui: &Rc<Ui>, edit: Option<BackupJob>) {
 
     // Repo: where the encrypted snapshots live (local or a cloud).
     let grepo = adw::PreferencesGroup::builder()
-        .title("Repository")
-        .description("Where the encrypted snapshots are stored.")
+        .title("Where to store it")
+        .description("Where the encrypted snapshots are kept (this computer or a cloud).")
         .build();
     let (repo_combo, repo_path, repo_browse) = syncs::endpoint_rows(&label_refs);
     grepo.add(&repo_combo);
@@ -500,10 +500,10 @@ pub fn present_new(ui: &Rc<Ui>, edit: Option<BackupJob>) {
     prefs.add(&grepo);
     syncs::wire_browse(ui, options.clone(), &repo_combo, &repo_path, &repo_browse);
 
-    // Exclude patterns: skip build trees and caches so a huge folder does not bloat the repo.
+    // Skip files: build trees and caches so a huge folder does not bloat the repo.
     let gexcl = adw::PreferencesGroup::builder()
-        .title("Exclude")
-        .description("Skip matching files. Comma-separated (e.g. node_modules, .git, *.tmp).")
+        .title("Skip these files (optional)")
+        .description("Files to leave out, comma-separated. For example: photo cache, *.tmp, .git")
         .build();
     let excl_row = adw::EntryRow::builder().title("Patterns").build();
     gexcl.add(&excl_row);
@@ -512,9 +512,9 @@ pub fn present_new(ui: &Rc<Ui>, edit: Option<BackupJob>) {
     let gpw = adw::PreferencesGroup::builder()
         .title("Password")
         .description(
-            "Encrypts the repository. There is no reset and no recovery: if this password is lost \
-             or mistyped, the backups can never be read again. Type it twice, and save it in a \
-             password manager now.",
+            "Encrypts the backup. There is no reset and no recovery: if this password is lost or \
+             mistyped, the backup can never be read again. Use Suggest a strong password and Save a \
+             recovery sheet below to keep it safe.",
         )
         .build();
     let pw_row = adw::PasswordEntryRow::builder().title("Password").build();
@@ -526,7 +526,67 @@ pub fn present_new(ui: &Rc<Ui>, edit: Option<BackupJob>) {
     gpw.add(&pw_row);
     gpw.add(&pw_confirm);
     gpw.add(&pw_ack);
+
+    // Pair the (correct, scary) warning with concrete safe actions: generate a strong password, and
+    // write a durable recovery sheet, so a zero-knowledge backup never becomes its own data-loss trap.
+    let suggest = gtk::Button::with_label("Suggest a strong password");
+    suggest.add_css_class("flat");
+    let save_sheet = gtk::Button::with_label("Save a recovery sheet");
+    save_sheet.add_css_class("flat");
+    let pw_btns = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    pw_btns.set_margin_top(6);
+    pw_btns.append(&suggest);
+    pw_btns.append(&save_sheet);
+    gpw.add(&pw_btns);
+    let suggested_label = gtk::Label::new(None);
+    suggested_label.add_css_class("dim");
+    suggested_label.set_wrap(true);
+    suggested_label.set_xalign(0.0);
+    suggested_label.set_selectable(true);
+    suggested_label.set_visible(false);
+    suggested_label.set_margin_top(4);
+    gpw.add(&suggested_label);
     prefs.add(&gpw);
+
+    // Suggest: generate a strong key, fill both fields, and reveal it so the user can record it.
+    {
+        let (pw_r, pw_c, lbl) = (pw_row.clone(), pw_confirm.clone(), suggested_label.clone());
+        suggest.connect_clicked(move |_| {
+            let key = esp_core::secret::generate_recovery_key();
+            pw_r.set_text(&key);
+            pw_c.set_text(&key);
+            lbl.set_text(&format!(
+                "Suggested password: {key}\nWrite it down, or use Save a recovery sheet. It is shown \
+                 only here."
+            ));
+            lbl.set_visible(true);
+        });
+    }
+    // Save a recovery sheet: a human-readable file with the backup name, where it is stored, and the
+    // password, to the user's Downloads folder.
+    {
+        let (ui_s, pw_r, name_r, opts_s, repo_c, repo_p) = (
+            ui.clone(),
+            pw_row.clone(),
+            name_row.clone(),
+            options.clone(),
+            repo_combo.clone(),
+            repo_path.clone(),
+        );
+        save_sheet.connect_clicked(move |_| {
+            let pw = pw_r.text().to_string();
+            if pw.is_empty() {
+                ui_s.toast("Enter or suggest a password first, then save the sheet.");
+                return;
+            }
+            let name = name_r.text().to_string();
+            let repo = syncs::endpoint_from(&opts_s, repo_c.selected(), &repo_p.text()).display();
+            match esp_core::write_recovery_sheet(&name, &repo, &pw) {
+                Ok(path) => ui_s.toast(&format!("Recovery sheet saved to {}", path.display())),
+                Err(e) => ui_s.toast(&format!("Could not save the sheet: {e}")),
+            }
+        });
+    }
 
     // When: back up on its own, on a schedule (while Oortery is open), optionally at a chosen time.
     let (init_sched, init_at) = edit
