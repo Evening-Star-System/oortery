@@ -135,6 +135,14 @@ fn job_row(ui: &Rc<Ui>, job: BackupJob) -> adw::ActionRow {
         row.add_suffix(&sb);
     }
 
+    // Durable last-run and last-verify status, so the row still reports health after a toast fades.
+    if let Some(o) = esp_core::runlog::last_outcome("backup", &job.id) {
+        row.add_suffix(&syncs::status_badge(o, false));
+    }
+    if let Some(o) = esp_core::runlog::last_outcome("verify", &job.id) {
+        row.add_suffix(&syncs::status_badge(o, true));
+    }
+
     let bar = gtk::ProgressBar::new();
     bar.set_valign(gtk::Align::Center);
     bar.set_width_request(150);
@@ -243,6 +251,7 @@ fn run_backup(
                     run_p.set_sensitive(true);
                     bar_p.set_visible(false);
                     row_p.set_subtitle(&base);
+                    esp_core::runlog::record_outcome("backup", &job_id, res.is_ok());
                     match res {
                         Ok(_) => {
                             // Record real success (passed integrity) so the Overview reflects it.
@@ -251,6 +260,7 @@ fn run_backup(
                         }
                         Err(e) => ui_p.toast(&format!("{name} backup failed: {e}")),
                     }
+                    refresh(&ui_p);
                     break;
                 }
             }
@@ -268,15 +278,17 @@ fn verify_backup(ui: &Rc<Ui>, job: &BackupJob) {
     std::thread::spawn(move || {
         let _ = tx.send_blocking(esp_core::check_repo(&job_t).map_err(|e| e.to_string()));
     });
-    let (ui_p, name) = (ui.clone(), job.name.clone());
+    let (ui_p, name, job_id) = (ui.clone(), job.name.clone(), job.id.clone());
     glib::spawn_future_local(async move {
         if let Ok(res) = rx.recv().await {
+            esp_core::runlog::record_outcome("verify", &job_id, res.is_ok());
             match res {
                 Ok(()) => ui_p.toast(&format!("\u{201c}{name}\u{201d} is intact and restorable")),
                 Err(e) => ui_p.toast(&format!(
                     "\u{201c}{name}\u{201d} integrity check FAILED: {e}"
                 )),
             }
+            refresh(&ui_p);
         }
     });
 }
@@ -296,6 +308,7 @@ pub(crate) fn run_detached(ui: &Rc<Ui>, job: &BackupJob) {
     glib::spawn_future_local(async move {
         while let Ok(msg) = rx.recv().await {
             if let Msg::Done(res) = msg {
+                esp_core::runlog::record_outcome("backup", &job_id, res.is_ok());
                 match res {
                     Ok(_) => {
                         let _ = esp_core::runlog::record_success("backup", &job_id);
@@ -303,6 +316,7 @@ pub(crate) fn run_detached(ui: &Rc<Ui>, job: &BackupJob) {
                     }
                     Err(e) => ui_p.toast(&format!("Scheduled '{name}' backup failed: {e}")),
                 }
+                refresh(&ui_p);
                 break;
             }
         }

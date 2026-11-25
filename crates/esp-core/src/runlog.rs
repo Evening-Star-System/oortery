@@ -56,6 +56,54 @@ pub fn last_success(kind: &str, id: &str) -> Option<i64> {
     load().get(&key(kind, id)).copied()
 }
 
+// --- Last-outcome store (ok OR failed, and when) ---------------------------------------------------
+//
+// The success store above answers "are we protected?" and so records only successes. The UI also
+// wants to show the LAST outcome on each row even when it failed, so this parallel store records both,
+// kept in its own file so the health read is never affected.
+
+/// The last run (or verify) outcome for a job: whether it succeeded, and when (Unix seconds).
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Outcome {
+    pub ts: i64,
+    pub ok: bool,
+}
+
+fn outcomes_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("outcomes.json"))
+}
+
+fn load_outcomes() -> BTreeMap<String, Outcome> {
+    outcomes_path()
+        .ok()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Record the last outcome for `kind`/`id` as of now. `kind` is "sync", "backup", or "verify".
+/// Best-effort: a write failure is swallowed, never failing the run it describes.
+pub fn record_outcome(kind: &str, id: &str, ok: bool) {
+    let mut map = load_outcomes();
+    map.insert(key(kind, id), Outcome { ts: now_unix(), ok });
+    if let Ok(path) = outcomes_path() {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(json) = serde_json::to_vec_pretty(&map) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, &json).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+}
+
+/// The last recorded outcome for `kind`/`id`, if any.
+pub fn last_outcome(kind: &str, id: &str) -> Option<Outcome> {
+    load_outcomes().get(&key(kind, id)).copied()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,6 +126,32 @@ mod tests {
         // A different id, and a different kind with the same id, stay independent.
         assert!(last_success("backup", "docs").is_none());
         assert!(last_success("sync", "photos").is_none());
+
+        std::env::remove_var("XDG_CONFIG_HOME");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn records_and_reads_back_outcomes() {
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("oortery-outcomes-{}", std::process::id()));
+        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(last_outcome("sync", "a").is_none());
+        // A success and a failure read back with the right flag.
+        record_outcome("sync", "a", true);
+        record_outcome("backup", "b", false);
+        assert!(last_outcome("sync", "a").unwrap().ok);
+        assert!(!last_outcome("backup", "b").unwrap().ok);
+        assert!(last_outcome("sync", "a").unwrap().ts > 0);
+        // A later outcome overwrites the earlier one.
+        record_outcome("sync", "a", false);
+        assert!(!last_outcome("sync", "a").unwrap().ok);
+        // The outcome store does not touch the success store.
+        assert!(last_success("sync", "a").is_none());
 
         std::env::remove_var("XDG_CONFIG_HOME");
         let _ = std::fs::remove_dir_all(&dir);

@@ -124,6 +124,26 @@ pub(crate) fn find_run_button(root: &gtk::Widget) -> Option<gtk::Button> {
     find_button(root, "media-playback-start-symbolic")
 }
 
+/// A durable status badge for a row, from a recorded outcome. `verify` picks backup-verify wording.
+/// A failed outcome is styled danger so a problem reads at a glance. Shared by Syncs and Backups.
+pub(crate) fn status_badge(o: esp_core::runlog::Outcome, verify: bool) -> gtk::Label {
+    // `ago` takes elapsed seconds, not a timestamp.
+    let age = esp_core::ago(esp_core::now_unix() - o.ts);
+    let text = match (verify, o.ok) {
+        (true, true) => format!("Verified {age}"),
+        (true, false) => format!("Verify failed {age}"),
+        (false, true) => format!("Ran ok {age}"),
+        (false, false) => format!("Last run failed {age}"),
+    };
+    let lbl = gtk::Label::new(Some(&text));
+    lbl.add_css_class("badge");
+    lbl.set_valign(gtk::Align::Center);
+    if !o.ok {
+        lbl.add_css_class("danger");
+    }
+    lbl
+}
+
 /// One job row: name, source to destination, a mode badge, a hidden progress bar, and Run.
 fn job_row(ui: &Rc<Ui>, job: Job) -> adw::ActionRow {
     let base_subtitle = format!("{} to {}", job.src.display(), job.dst.display());
@@ -156,6 +176,11 @@ fn job_row(ui: &Rc<Ui>, job: Job) -> adw::ActionRow {
         sb.set_valign(gtk::Align::Center);
         sb.set_tooltip_text(Some("Runs automatically while Oortery is open."));
         row.add_suffix(&sb);
+    }
+
+    // Durable last-run status, so the row still says what happened after the toast fades.
+    if let Some(o) = esp_core::runlog::last_outcome("sync", &job.id) {
+        row.add_suffix(&status_badge(o, false));
     }
 
     let bar = gtk::ProgressBar::new();
@@ -329,11 +354,15 @@ fn run_job(
                     run_p.set_tooltip_text(Some("Resume this sync"));
                 } else if st.success {
                     let _ = esp_core::runlog::record_success("sync", &job_id);
+                    esp_core::runlog::record_outcome("sync", &job_id, true);
                     // Tally what this sync moved to safety for the "protected by Oortery" total.
                     let _ = esp_core::record_protected(stats.bytes.max(0) as u64);
                     done(format!("{name} finished"));
+                    refresh(&ui_p);
                 } else {
+                    esp_core::runlog::record_outcome("sync", &job_id, false);
                     done(format!("{name} failed: {}", st.error));
+                    refresh(&ui_p);
                 }
                 glib::ControlFlow::Break
             }
@@ -487,6 +516,7 @@ pub(crate) fn run_detached(ui: &Rc<Ui>, job: &Job) {
                 let left = ui_p.active_syncs.get().saturating_sub(1);
                 ui_p.active_syncs.set(left);
                 ui_p.refresh_active_count();
+                esp_core::runlog::record_outcome("sync", &job_id, st.success);
                 if st.success {
                     let _ = esp_core::runlog::record_success("sync", &job_id);
                     // Tally what this scheduled sync moved to safety.
@@ -496,6 +526,7 @@ pub(crate) fn run_detached(ui: &Rc<Ui>, job: &Job) {
                 } else {
                     ui_p.toast(&format!("Scheduled '{name}' failed: {}", st.error));
                 }
+                refresh(&ui_p);
                 glib::ControlFlow::Break
             }
             Ok(_) => glib::ControlFlow::Continue,
