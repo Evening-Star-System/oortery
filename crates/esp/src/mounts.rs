@@ -52,6 +52,18 @@ pub fn page() -> (gtk::Widget, gtk::ListBox) {
 /// already mounted (e.g. on a second activation) is left alone, and a Tier-D remote that needs
 /// re-auth simply does not come back without blocking startup. Call once at startup.
 pub fn auto_remount(ui: &Rc<Ui>) {
+    // First, clear any dead mounts a prior crash or force-quit left under our root (the file manager
+    // shows those as "location cannot be displayed"). At startup this process has mounted nothing, so
+    // anything still mounted under ~/Oortery is stale. Bookmarks for them are pruned separately.
+    let root =
+        PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join("Oortery");
+    let cleared = esp_core::clear_orphaned_mounts(&root);
+    if cleared > 0 {
+        esp_core::diag::info(format!(
+            "Cleared {cleared} stale mount(s) from a previous session"
+        ));
+    }
+
     let remembered = esp_core::mountkeep::remembered();
     if remembered.is_empty() {
         return;

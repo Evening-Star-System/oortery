@@ -40,10 +40,15 @@ pub fn page() -> (gtk::Widget, gtk::Label, gtk::ListBox, gtk::ToggleButton) {
     speed.add_css_class("stat-accent");
     speed.set_valign(gtk::Align::Center);
 
-    // Pause/resume all transfers (throttles the engine to a crawl, then lifts it). Wired in main.
-    let pause = gtk::ToggleButton::with_label("Pause");
+    // Slow/restore ALL transfers via a global bandwidth throttle. This is honestly a throttle, not a
+    // stop (rclone's bwlimit cannot hit zero, and it does not touch directory listings), so it is
+    // labelled as such; to truly stop one upload, use its Pause on the Syncs page. Wired in main.
+    let pause = gtk::ToggleButton::with_label("Slow all");
     pause.set_valign(gtk::Align::Center);
-    pause.set_tooltip_text(Some("Pause all transfers, then resume where they left off"));
+    pause.set_tooltip_text(Some(
+        "Slow every file transfer to a crawl to free up your connection. To fully stop one upload, \
+         pause it on the Syncs page.",
+    ));
 
     header.append(&titles);
     header.append(&speed);

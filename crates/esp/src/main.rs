@@ -904,21 +904,22 @@ fn build_ui(app: &adw::Application) {
         peers::refresh(&ui);
     }
 
-    // Pause / resume all transfers from the Activity header.
+    // Slow / restore all transfers from the Activity header (a global bandwidth throttle, honestly
+    // labelled: it is not a true stop, which lives per-upload on the Syncs page).
     let ui_pause = ui.clone();
     activity_pause.connect_toggled(move |btn| {
-        let paused = btn.is_active();
-        btn.set_label(if paused { "Resume" } else { "Pause" });
+        let slowed = btn.is_active();
+        btn.set_label(if slowed { "Full speed" } else { "Slow all" });
         match ui_pause.ensure_rcd() {
             Ok(rcd) => {
-                let rate = if paused { "1" } else { "off" };
+                let rate = if slowed { "1" } else { "off" };
                 if let Err(e) = esp_core::set_transfer_rate(rcd.port(), rate) {
                     ui_pause.toast(&format!("Could not change transfers: {e}"));
                 } else {
-                    ui_pause.toast(if paused {
-                        "Transfers paused"
+                    ui_pause.toast(if slowed {
+                        "Transfers slowed to a crawl"
                     } else {
-                        "Transfers resumed"
+                        "Transfers back to full speed"
                     });
                 }
             }

@@ -396,6 +396,24 @@ pub fn list_mounts(port: u16) -> Result<Vec<Mount>> {
         .collect())
 }
 
+/// Lazily detach any FUSE mount under `root` left over from a previous session. A crash or a
+/// force-quit kills the daemon without unmounting, leaving a dead mount the file manager shows as
+/// "location cannot be displayed". Call this at startup, where this process has mounted nothing yet,
+/// so every mount found under our root is stale and safe to clear. Returns how many it detached.
+pub fn clear_orphaned_mounts(root: &Path) -> usize {
+    let Some(points) = os_mount_points() else {
+        return 0;
+    };
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut cleared = 0;
+    for p in points {
+        if p.starts_with(&root) && lazy_unmount(&p.to_string_lossy()) {
+            cleared += 1;
+        }
+    }
+    cleared
+}
+
 /// Is `point` actually mounted right now? Single source of truth for the Mounts UI.
 ///
 /// Two earlier approaches each failed one way. Trusting the daemon's `listmounts` over-reports: a
