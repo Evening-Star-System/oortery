@@ -41,6 +41,20 @@ pub fn prune_places() {
     }
 }
 
+/// Install a menu launcher + icon into `~/.local/share` so the desktop can resolve this app's window
+/// icon. A bare AppImage has no installed desktop entry, and a Wayland compositor shows a window's
+/// icon by matching its app-id to an installed `.desktop` file, so without this the real icon never
+/// appears and the user sees a generic placeholder. Writing the entry (filename == app-id) and
+/// copying the bundled icon fixes the taskbar/overview icon and adds Oortery to the app menu.
+///
+/// AppImage-only and best-effort: it needs `$APPIMAGE` (the stable outer path) and `$APPDIR` (the
+/// mounted bundle, where the icon lives), both set by the AppImage runtime. A dev/cargo run has
+/// neither, so it is a no-op there. Idempotent: it just rewrites the same files.
+pub fn install_launcher() {
+    #[cfg(target_os = "linux")]
+    linux::install_launcher();
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::fmt::Write as _;
@@ -145,6 +159,65 @@ mod linux {
         uri_of(line).is_some_and(|u| u.starts_with(root_uri))
     }
 
+    const APP_ID: &str = "app.eveningstar.Oortery";
+
+    /// `$XDG_DATA_HOME` or `~/.local/share`.
+    fn data_home() -> Option<PathBuf> {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+    }
+
+    pub(super) fn install_launcher() {
+        // Only meaningful from inside an AppImage: $APPIMAGE is the stable launcher path to run, and
+        // $APPDIR is the mounted bundle holding the icon. A normal install / dev run has neither.
+        let (Some(appimage), Some(appdir), Some(data)) = (
+            std::env::var_os("APPIMAGE"),
+            std::env::var_os("APPDIR"),
+            data_home(),
+        ) else {
+            return;
+        };
+        let appimage = PathBuf::from(appimage);
+        let appdir = PathBuf::from(appdir);
+
+        // Copy the bundled scalable icon into the user icon theme so Icon=<app-id> resolves.
+        let icon_src = appdir
+            .join("usr/share/icons/hicolor/scalable/apps")
+            .join(format!("{APP_ID}.svg"));
+        let icon_dir = data.join("icons/hicolor/scalable/apps");
+        if std::fs::create_dir_all(&icon_dir).is_ok() {
+            let _ = std::fs::copy(&icon_src, icon_dir.join(format!("{APP_ID}.svg")));
+        }
+
+        // The menu entry. Filename MUST equal the app-id so a Wayland compositor maps the window
+        // (whose app-id GTK sets from the application id) to this entry and reads its Icon.
+        // StartupWMClass does the same for X11 window managers.
+        let apps = data.join("applications");
+        if std::fs::create_dir_all(&apps).is_ok() {
+            let exec = appimage.to_string_lossy();
+            let entry = format!(
+                "[Desktop Entry]\n\
+                 Type=Application\n\
+                 Name=Oortery\n\
+                 Comment=Mission control for all your data\n\
+                 Exec={exec} %U\n\
+                 Icon={APP_ID}\n\
+                 Terminal=false\n\
+                 Categories=Utility;Network;FileTransfer;\n\
+                 StartupWMClass={APP_ID}\n"
+            );
+            let _ = std::fs::write(apps.join(format!("{APP_ID}.desktop")), entry);
+        }
+
+        // Nudge the icon cache if the tool is present (GTK also scans, so this is best-effort).
+        let _ = std::process::Command::new("gtk-update-icon-cache")
+            .arg("-f")
+            .arg(data.join("icons/hicolor"))
+            .output();
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -194,6 +267,48 @@ mod linux {
             assert!(!body.contains("Oortery/Internxt"));
             assert!(body.contains("Pics Pics"));
             let _ = std::fs::remove_file(&f);
+        }
+
+        #[test]
+        fn install_launcher_writes_entry_and_copies_icon() {
+            let _env = crate::TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let base = std::env::temp_dir().join(format!("esp-launcher-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let icon_src = base
+                .join("appdir/usr/share/icons/hicolor/scalable/apps")
+                .join("app.eveningstar.Oortery.svg");
+            std::fs::create_dir_all(icon_src.parent().unwrap()).unwrap();
+            std::fs::write(&icon_src, b"<svg/>").unwrap();
+            let data = base.join("data");
+
+            std::env::set_var("APPIMAGE", "/opt/Apps/Oortery-x86_64.AppImage");
+            std::env::set_var("APPDIR", base.join("appdir"));
+            std::env::set_var("XDG_DATA_HOME", &data);
+            install_launcher();
+            std::env::remove_var("APPIMAGE");
+            std::env::remove_var("APPDIR");
+            std::env::remove_var("XDG_DATA_HOME");
+
+            let entry = data.join("applications/app.eveningstar.Oortery.desktop");
+            let body = std::fs::read_to_string(&entry).expect("desktop entry written");
+            assert!(
+                body.contains("Exec=/opt/Apps/Oortery-x86_64.AppImage %U"),
+                "{body}"
+            );
+            assert!(body.contains("Icon=app.eveningstar.Oortery"), "{body}");
+            assert!(
+                body.contains("StartupWMClass=app.eveningstar.Oortery"),
+                "{body}"
+            );
+            // Filename equals the app-id so a Wayland compositor maps the window to it.
+            assert!(entry.file_name().unwrap() == "app.eveningstar.Oortery.desktop");
+            // Icon copied into the user theme where Icon=<app-id> resolves.
+            assert!(data
+                .join("icons/hicolor/scalable/apps/app.eveningstar.Oortery.svg")
+                .exists());
+            let _ = std::fs::remove_dir_all(&base);
         }
 
         #[test]

@@ -331,6 +331,11 @@ fn main() -> glib::ExitCode {
         // Use our own icon (the static evening-star glyph) for the window, taskbar, and Activities,
         // so it is not left to app-id/theme matching that can miss on some setups.
         gtk::Window::set_default_icon_name(APP_ID);
+        // On Wayland, set_default_icon_name has no effect: the compositor shows a window's icon by
+        // matching its app-id to an INSTALLED desktop entry, which a bare AppImage does not have, so
+        // the user sees a generic placeholder. Self-install a menu entry + icon so the real icon
+        // appears (and Oortery joins the app menu). Best-effort, AppImage-only.
+        esp_core::desktop::install_launcher();
         // No mounts are live at startup (they end with the session), so clear any sidebar
         // bookmarks a prior crash may have left pointing at now-empty mountpoints.
         esp_core::desktop::prune_places();
