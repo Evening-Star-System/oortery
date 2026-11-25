@@ -507,6 +507,24 @@ fn unescape_mount_field(field: &str) -> String {
     out
 }
 
+/// Which way a transfer is going, so the UI can show a directionally-correct icon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    /// Local to cloud (uploading).
+    Upload,
+    /// Cloud to local (downloading).
+    Download,
+    /// Remote to remote, or local to local: neither clearly up nor down.
+    Sideways,
+}
+
+/// True when an rclone fs string names a remote (`name:...`) rather than a local path. A local fs on
+/// Linux is an absolute/relative path (`/home/me`, `./x`); a remote has a `name:` prefix, so a colon
+/// appears in the first path segment and the string does not start with `/`.
+fn fs_is_remote(fs: &str) -> bool {
+    !fs.starts_with('/') && fs.split('/').next().is_some_and(|seg| seg.contains(':'))
+}
+
 /// One file currently being transferred, from `core/stats`'s `transferring` array.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Transfer {
@@ -524,6 +542,23 @@ pub struct Transfer {
     pub speed: f64,
     #[serde(default)]
     pub eta: Option<f64>,
+    /// The source/destination fs strings rclone reports per transfer, used to derive `direction`.
+    #[serde(default, rename = "srcFs")]
+    pub src_fs: String,
+    #[serde(default, rename = "dstFs")]
+    pub dst_fs: String,
+}
+
+impl Transfer {
+    /// Which way this file is moving, from its source and destination fs. Local to remote is an
+    /// upload, remote to local a download, anything else sideways.
+    pub fn direction(&self) -> Direction {
+        match (fs_is_remote(&self.src_fs), fs_is_remote(&self.dst_fs)) {
+            (false, true) => Direction::Upload,
+            (true, false) => Direction::Download,
+            _ => Direction::Sideways,
+        }
+    }
 }
 
 /// A live snapshot of what the engine is moving right now, for the Activity view.
@@ -570,6 +605,28 @@ mod tests {
         assert!(std::path::Path::new(&point).is_dir());
         prepare_mountpoint(&point).expect("idempotent prepare");
         let _ = std::fs::remove_dir_all(std::path::Path::new(&point).parent().unwrap());
+    }
+
+    #[test]
+    fn transfer_direction_from_src_and_dst() {
+        let t = |src: &str, dst: &str| Transfer {
+            src_fs: src.into(),
+            dst_fs: dst.into(),
+            ..Default::default()
+        };
+        // Local source, remote destination = upload (files going up to a cloud).
+        assert_eq!(
+            t("/home/me/Movies", "internxt:Movies").direction(),
+            Direction::Upload
+        );
+        // Remote source, local destination = download.
+        assert_eq!(
+            t("internxt:Movies", "/home/me/Movies").direction(),
+            Direction::Download
+        );
+        // Remote to remote, and local to local, are sideways.
+        assert_eq!(t("gdrive:x", "internxt:x").direction(), Direction::Sideways);
+        assert_eq!(t("/a", "/b").direction(), Direction::Sideways);
     }
 
     #[test]

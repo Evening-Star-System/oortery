@@ -74,6 +74,7 @@ mod tests {
             percentage: 0.0,
             speed,
             eta: None,
+            ..Default::default()
         }
     }
 

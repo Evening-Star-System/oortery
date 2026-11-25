@@ -164,7 +164,14 @@ pub fn start_polling(ui: &Rc<Ui>) {
                         .title(&t.name)
                         .subtitle(&subtitle)
                         .build();
-                    row.add_prefix(&gtk::Image::from_icon_name("folder-download-symbolic"));
+                    // Directionally-correct icon: up for uploads, down for downloads, both ways for
+                    // a sideways (remote-to-remote) move. Set once; a file's direction never changes.
+                    let dir_icon = match t.direction() {
+                        esp_core::Direction::Upload => "network-transmit-symbolic",
+                        esp_core::Direction::Download => "network-receive-symbolic",
+                        esp_core::Direction::Sideways => "network-transmit-receive-symbolic",
+                    };
+                    row.add_prefix(&gtk::Image::from_icon_name(dir_icon));
                     let bar = gtk::ProgressBar::new();
                     bar.set_valign(gtk::Align::Center);
                     bar.set_width_request(160);
