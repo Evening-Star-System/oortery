@@ -41,7 +41,7 @@ pub use backups::{
 pub use dashboard::{ago, summary, Health, Summary};
 pub use engine::{
     activity, is_mounted, list_dirs, list_mounts, mount, mounted_among, rc_at, set_transfer_rate,
-    unmount, Activity, DirEntry, JobStats, JobStatus, Mount, Rcd, Transfer,
+    stop_group, unmount, Activity, DirEntry, JobStats, JobStatus, Mount, Rcd, Transfer,
 };
 pub use jobs::{
     home_dir, load_jobs, now_unix, save_jobs, slug_id, took_corrupt_recovery, DayTime, Endpoint,

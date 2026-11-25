@@ -8,6 +8,7 @@ use crate::Ui;
 use adw::prelude::*;
 use esp_core::{Endpoint, Job, JobStats, SyncMode};
 use gtk::glib;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -200,17 +201,47 @@ fn job_row(ui: &Rc<Ui>, job: Job) -> adw::ActionRow {
         });
     }
 
+    // Per-upload run/pause state: while a job runs, `running` holds its (port, group) so the same
+    // button can STOP that specific upload (job/stopgroup); `paused` marks a stop the user asked for,
+    // so the finish reads as "paused", not "failed". Resume is just running again (rclone skips the
+    // files already copied).
+    let running: Rc<RefCell<Option<(u16, String)>>> = Rc::new(RefCell::new(None));
+    let paused = Rc::new(Cell::new(false));
+
     let ui2 = ui.clone();
     let row2 = row.clone();
     let bar2 = bar.clone();
     let run2 = run.clone();
-    run.connect_clicked(move |_| {
-        run_job(&ui2, &job, &base_subtitle, &row2, &bar2, &run2);
+    let running2 = running.clone();
+    let paused2 = paused.clone();
+    run.connect_clicked(move |btn| {
+        if let Some((port, group)) = running2.borrow().clone() {
+            // Pause this specific upload. The poll loop sees it finish and resets the row.
+            paused2.set(true);
+            let _ = esp_core::stop_group(port, &group);
+            btn.set_sensitive(false);
+            btn.set_tooltip_text(Some("Pausing\u{2026}"));
+        } else {
+            run_job(
+                &ui2,
+                &job,
+                &base_subtitle,
+                &row2,
+                &bar2,
+                &run2,
+                &running2,
+                &paused2,
+            );
+        }
     });
     row
 }
 
-/// Start a job on the daemon and poll its progress into the row until it finishes.
+/// Start a job on the daemon and poll its progress into the row until it finishes. While it runs, the
+/// Run button becomes a Pause for THIS upload (`running` holds its port+group); a user pause sets
+/// `paused` so the finish reads as "paused", not "failed", and the button returns to a play icon that
+/// resumes (rclone skips files already copied).
+#[allow(clippy::too_many_arguments)]
 fn run_job(
     ui: &Rc<Ui>,
     job: &Job,
@@ -218,6 +249,8 @@ fn run_job(
     row: &adw::ActionRow,
     bar: &gtk::ProgressBar,
     run: &gtk::Button,
+    running: &Rc<RefCell<Option<(u16, String)>>>,
+    paused: &Rc<Cell<bool>>,
 ) {
     let rcd = match ui.ensure_rcd() {
         Ok(r) => r,
@@ -239,7 +272,11 @@ fn run_job(
         }
     };
 
-    run.set_sensitive(false);
+    paused.set(false);
+    *running.borrow_mut() = Some((rcd.port(), group.clone()));
+    // The button now PAUSES this upload (it stays sensitive, unlike before).
+    run.set_icon_name("media-playback-pause-symbolic");
+    run.set_tooltip_text(Some("Pause this upload"));
     bar.set_visible(true);
     bar.set_fraction(0.0);
     row.set_subtitle("Starting...");
@@ -250,6 +287,8 @@ fn run_job(
     let row_p = row.clone();
     let bar_p = bar.clone();
     let run_p = run.clone();
+    let running_p = running.clone();
+    let paused_p = paused.clone();
     let base = base_subtitle.to_string();
     let name = job.name.clone();
     let job_id = job.id.clone();
@@ -268,7 +307,11 @@ fn run_job(
         row_p.set_subtitle(&progress_text(&stats));
 
         let done = |message: String| {
+            // Back to a resume-able play button, no longer mid-run.
+            *running_p.borrow_mut() = None;
             run_p.set_sensitive(true);
+            run_p.set_icon_name("media-playback-start-symbolic");
+            run_p.set_tooltip_text(Some("Run this sync now"));
             bar_p.set_visible(false);
             row_p.set_subtitle(&base);
             let left = ui_p.active_syncs.get().saturating_sub(1);
@@ -279,7 +322,11 @@ fn run_job(
 
         match rcd.job_status(jobid) {
             Ok(st) if st.finished => {
-                if st.success {
+                if paused_p.get() {
+                    // The user paused this upload; it is not a failure. Resume by running again.
+                    done(format!("{name} paused - click play to resume"));
+                    run_p.set_tooltip_text(Some("Resume this sync"));
+                } else if st.success {
                     let _ = esp_core::runlog::record_success("sync", &job_id);
                     // Tally what this sync moved to safety for the "protected by Oortery" total.
                     let _ = esp_core::record_protected(stats.bytes.max(0) as u64);

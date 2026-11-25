@@ -366,6 +366,15 @@ pub fn set_transfer_rate(port: u16, rate: &str) -> Result<()> {
     Ok(())
 }
 
+/// Pause one specific upload: stop every job in `group` (the `_group` tag a sync was started with).
+/// Unlike `set_transfer_rate` (a global bandwidth throttle) this is a real, per-upload stop; re-running
+/// the job resumes it, skipping files already copied. rclone has no per-FILE pause, so a single job
+/// is the finest grain available. Idempotent: stopping an already-finished group is a no-op.
+pub fn stop_group(port: u16, group: &str) -> Result<()> {
+    rc_at(port, "job/stopgroup", serde_json::json!({ "group": group }))?;
+    Ok(())
+}
+
 /// The mounts the daemon serves, used to map a live mount point back to its `fs`. This is the
 /// daemon's registry, which can lag reality (see `is_mounted`); for "is it actually mounted" use
 /// `is_mounted` / `mounted_among`, not this.
@@ -654,6 +663,75 @@ mod tests {
         );
 
         let _ = lazy_unmount(&point_s);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stop_group_halts_a_running_upload() {
+        if crate::rclone_path().is_none() {
+            eprintln!("rclone not installed; skipping");
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("esp-stopgrp-{}", std::process::id()));
+        let src = base.join("src");
+        let dst = base.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        // ~15 MB so that, throttled hard, a natural finish would take ~2 minutes; we will stop it in
+        // seconds and prove it halted well before then.
+        for i in 0..30 {
+            std::fs::write(src.join(format!("f{i}.bin")), vec![7u8; 512 * 1024]).unwrap();
+        }
+        let rcd = match Rcd::start() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("rcd did not start ({e}); skipping");
+                let _ = std::fs::remove_dir_all(&base);
+                return;
+            }
+        };
+        let _ = rcd.rc("core/bwlimit", serde_json::json!({ "rate": "128k" }));
+        let job = Job {
+            id: "t".into(),
+            name: "t".into(),
+            src: Endpoint {
+                remote: None,
+                path: src.to_string_lossy().into_owned(),
+            },
+            dst: Endpoint {
+                remote: None,
+                path: dst.to_string_lossy().into_owned(),
+            },
+            mode: SyncMode::Copy,
+            schedule: Schedule::Manual,
+            last_run: None,
+            at: None,
+        };
+        let group = "esp/test/1";
+        let jobid = rcd.start_job(&job, group).expect("start job");
+        // Wait until it is actually moving bytes.
+        for _ in 0..40 {
+            if rcd.job_stats(group).bytes > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let start = Instant::now();
+        stop_group(rcd.port(), group).expect("stop_group");
+        // It should finish (because it was stopped) far faster than the ~2 min natural time.
+        let mut finished = false;
+        for _ in 0..60 {
+            if rcd.job_status(jobid).map(|s| s.finished).unwrap_or(false) {
+                finished = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            finished && start.elapsed() < Duration::from_secs(15),
+            "stop_group should halt the upload within seconds (elapsed {:?})",
+            start.elapsed()
+        );
+        let _ = rcd.rc("core/bwlimit", serde_json::json!({ "rate": "off" }));
         let _ = std::fs::remove_dir_all(&base);
     }
 
