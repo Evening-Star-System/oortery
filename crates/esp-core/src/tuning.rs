@@ -160,23 +160,27 @@ pub fn mount_tuning_for(backend: &str) -> MountTuning {
         "local" => MountTuning::default(),
         // Slow network backends with no change-polling. WebDAV is how Internxt is mounted, and it
         // is the one that froze GNOME Files; Proton is likewise slow and touchy. Cache the most,
-        // hold attributes and listings the longest, and skip modtime reads.
+        // hold attributes and listings the LONGEST, and skip modtime reads. Listing a big folder here
+        // costs minutes server-side, so once paid we keep it: a 72h directory cache means reopening a
+        // folder in the same session is instant, and a 7-day content age (bounded by the 10G size cap,
+        // LRU-evicted) means a recently-opened file replays from disk for days, even across remounts.
         "webdav" | "internxt" | "protondrive" => MountTuning {
             cache_mode: Some("full"),
             cache_max_size: CACHE_SIZE,
-            cache_max_age: CACHE_AGE,
+            cache_max_age: Some("168h"),
             attr_timeout: Some("10s"),
-            dir_cache_time: Some("1h"),
+            dir_cache_time: Some("72h"),
             no_mod_time: true,
         },
         // Every other cloud (object stores, Drive-family, sftp/ftp): a cached, disk-like profile
-        // with moderate attribute and listing caches.
+        // with moderate attribute and listing caches (a longer 1h listing cache than the old 5m, so
+        // repeat browsing stays snappy without going as far as the slow tier).
         _ => MountTuning {
             cache_mode: Some("full"),
             cache_max_size: CACHE_SIZE,
             cache_max_age: CACHE_AGE,
             attr_timeout: Some("3s"),
-            dir_cache_time: Some("5m"),
+            dir_cache_time: Some("1h"),
             no_mod_time: false,
         },
     }
@@ -381,7 +385,9 @@ mod tests {
         let t = mount_tuning_for("webdav");
         let (vfs, mnt) = t.as_rc_params();
         assert_eq!(vfs["CacheMode"], "full");
-        assert_eq!(vfs["DirCacheTime"], "1h");
+        // Slow backends hold listings/content the longest so a re-browse is not another 5-min wait.
+        assert_eq!(vfs["DirCacheTime"], "72h");
+        assert_eq!(vfs["CacheMaxAge"], "168h");
         assert_eq!(vfs["NoModTime"], true);
         assert_eq!(mnt["AttrTimeout"], "10s");
         // Internxt's native type and Proton share the slow-backend profile.
@@ -396,7 +402,7 @@ mod tests {
         assert!(!t.is_default());
         let (vfs, mnt) = t.as_rc_params();
         assert_eq!(vfs["CacheMode"], "full");
-        assert_eq!(vfs["DirCacheTime"], "5m");
+        assert_eq!(vfs["DirCacheTime"], "1h");
         assert!(
             vfs.get("NoModTime").is_none(),
             "cloud default keeps modtime"

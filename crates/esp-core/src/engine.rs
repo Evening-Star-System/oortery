@@ -357,6 +357,21 @@ pub fn unmount(port: u16, mount_point: &str) -> Result<()> {
     }
 }
 
+/// Pre-warm a mount's cache: ask the VFS to enumerate `dir` recursively under `fs`, so the slow
+/// server-side listing (minutes on Internxt/WebDAV for a big folder) happens now, in the background,
+/// instead of when the user first browses. `fs` is the mounted `remote:root` (the same string passed
+/// to `mount`); an empty `dir` warms the whole mount. Meant to be called off the UI thread after a
+/// mount comes up; best-effort for the caller.
+pub fn refresh_vfs(port: u16, fs: &str, dir: &str) -> Result<()> {
+    // vfs/refresh reads `recursive` as a STRING ("true"), not a JSON bool, so pass it as one.
+    let mut params = serde_json::json!({ "fs": fs, "recursive": "true" });
+    if !dir.is_empty() {
+        params["dir"] = dir.into();
+    }
+    rc_at(port, "vfs/refresh", params)?;
+    Ok(())
+}
+
 /// Pause or resume all transfers by setting the daemon's bandwidth limit. `"1"` throttles to a
 /// crawl (an effective pause: in-flight transfers freeze and resume cleanly); `"off"` lifts it.
 /// rclone has no hard pause, so this is the standard freeze/resume; a stopped job would instead
@@ -738,6 +753,52 @@ mod tests {
         );
 
         let _ = lazy_unmount(&point_s);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn refresh_vfs_warms_a_mounts_cache() {
+        if crate::rclone_path().is_none() {
+            eprintln!("rclone not installed; skipping");
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("esp-prewarm-{}", std::process::id()));
+        let src = base.join("src");
+        std::fs::create_dir_all(src.join("Movies")).unwrap();
+        for i in 0..20 {
+            std::fs::write(src.join("Movies").join(format!("m{i}.txt")), b"x").unwrap();
+        }
+        let point = base.join("mnt");
+        let rcd = match Rcd::start() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("rcd did not start ({e}); skipping");
+                let _ = std::fs::remove_dir_all(&base);
+                return;
+            }
+        };
+        let fs = src.to_string_lossy().into_owned();
+        if mount(rcd.port(), &fs, &point.to_string_lossy()).is_err() {
+            eprintln!("local FUSE mount unavailable; skipping");
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        // The pre-warm call succeeds and populates the metadata cache.
+        refresh_vfs(rcd.port(), &fs, "").expect("refresh_vfs");
+        let stats = rcd
+            .rc("vfs/stats", serde_json::json!({ "fs": fs }))
+            .unwrap_or_default();
+        let files = stats
+            .get("metadataCache")
+            .and_then(|m| m.get("files"))
+            .and_then(|f| f.as_i64())
+            .unwrap_or(0);
+        assert!(
+            files >= 20,
+            "pre-warm should cache the folder listing, got {files} files"
+        );
+        let _ = lazy_unmount(&point.to_string_lossy());
         let _ = std::fs::remove_dir_all(&base);
     }
 

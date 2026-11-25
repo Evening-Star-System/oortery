@@ -206,6 +206,8 @@ fn mount(ui: &Rc<Ui>, name: &str) {
     } else {
         format!("{name}:{root}")
     };
+    // Keep the fs string for a post-mount cache pre-warm (the mount thread consumes its own copy).
+    let fs_warm = fs.clone();
     let (port, fs, point_t) = (rcd.port(), fs, point.clone());
     std::thread::spawn(move || {
         let _ = tx.send_blocking(esp_core::mount(port, &fs, &point_t).map_err(|e| e.to_string()));
@@ -223,6 +225,17 @@ fn mount(ui: &Rc<Ui>, name: &str) {
                 let _ = esp_core::mountkeep::remember(&name_c);
                 refresh(&ui_c);
                 ui_c.toast(&format!("Mounted {name_c} at {point_c}"));
+                // Pre-warm the cache in the background: a big folder on a slow backend (Internxt) can
+                // take minutes to list, so do it off the UI thread now, before the user browses, so it
+                // is ready instead of a wait. Best-effort and silent; a failure is logged, not toasted.
+                let warm_name = name_c.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = esp_core::refresh_vfs(port, &fs_warm, "") {
+                        esp_core::diag::info(format!(
+                            "Cache pre-warm for {warm_name} skipped: {e}"
+                        ));
+                    }
+                });
             }
             Ok(Err(e)) => {
                 refresh(&ui_c);
