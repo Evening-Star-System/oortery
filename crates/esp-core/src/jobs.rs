@@ -62,6 +62,10 @@ pub enum Schedule {
     /// Only runs when the user clicks Run. The default.
     #[default]
     Manual,
+    /// Event driven: a filesystem watcher pushes local changes to the destination a few seconds
+    /// after they settle (see `crate::watch`). Not time based, so every interval/due check returns
+    /// None/false; the watcher drives it instead. Only meaningful for a local source.
+    Live,
     Hourly,
     SixHourly,
     Daily,
@@ -81,7 +85,8 @@ impl Schedule {
     /// Seconds between automatic runs, or `None` for a manual-only job.
     pub fn interval_secs(self) -> Option<i64> {
         match self {
-            Schedule::Manual => None,
+            // Manual and Live are not interval driven (Live is event driven via the watcher).
+            Schedule::Manual | Schedule::Live => None,
             Schedule::Hourly => Some(3_600),
             Schedule::SixHourly => Some(6 * 3_600),
             Schedule::Daily => Some(24 * 3_600),
@@ -89,9 +94,15 @@ impl Schedule {
         }
     }
 
+    /// True for a schedule driven by the filesystem watcher rather than the clock.
+    pub fn is_live(self) -> bool {
+        matches!(self, Schedule::Live)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Schedule::Manual => "Manual",
+            Schedule::Live => "Live (as changes happen)",
             Schedule::Hourly => "Every hour",
             Schedule::SixHourly => "Every 6 hours",
             Schedule::Daily => "Every day",

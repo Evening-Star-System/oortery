@@ -30,6 +30,7 @@ pub mod settings;
 pub mod sovereignty;
 pub mod stall;
 pub mod tuning;
+pub mod watch;
 
 pub use autostart::{autostart_enabled, set_autostart};
 pub use backups::{
