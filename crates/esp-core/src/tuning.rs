@@ -28,6 +28,12 @@ pub struct Tuning {
     /// Low-level retries for transient backend errors. Research: never 1 (that turned a
     /// retriable blip into corruption); raise above the default so blips get retried.
     pub low_level_retries: Option<i64>,
+    /// Compare files by SIZE ONLY, and never try to update destination modtimes. Required for a
+    /// backend that cannot set modification times and exposes no hash (Internxt): rclone's default
+    /// size+modtime+checksum comparison then has nothing reliable to match on, so it re-uploads
+    /// every file on every run. Size-only stops that. The tradeoff (a changed file of the exact
+    /// same size is skipped) is acceptable for such a backend, where it is the only working signal.
+    pub size_only: bool,
 }
 
 impl Tuning {
@@ -46,6 +52,13 @@ impl Tuning {
         }
         if let Some(v) = self.low_level_retries {
             m.insert("LowLevelRetries".into(), v.into());
+        }
+        if self.size_only {
+            // Compare by size only, and do not touch modtimes, so a backend that cannot set
+            // modtime (Internxt) stops re-uploading files it already has.
+            m.insert("SizeOnly".into(), true.into());
+            m.insert("NoUpdateModTime".into(), true.into());
+            m.insert("NoUpdateDirModTime".into(), true.into());
         }
         serde_json::Value::Object(m)
     }
@@ -202,6 +215,7 @@ pub fn tuning_for(backend: &str) -> Tuning {
             checkers: Some(3),
             tpslimit: Some(4.0),
             low_level_retries: RETRIES,
+            ..Tuning::default()
         },
         // Google Drive: per-user quota 429s under load; a tps cap is the known mitigation.
         "drive" => Tuning {
@@ -209,6 +223,7 @@ pub fn tuning_for(backend: &str) -> Tuning {
             checkers: Some(8),
             tpslimit: Some(10.0),
             low_level_retries: RETRIES,
+            ..Tuning::default()
         },
         // Dropbox rate-limits namespace operations; stay moderate.
         "dropbox" => Tuning {
@@ -216,6 +231,7 @@ pub fn tuning_for(backend: &str) -> Tuning {
             checkers: Some(6),
             tpslimit: Some(12.0),
             low_level_retries: RETRIES,
+            ..Tuning::default()
         },
         // pCloud stalls and keeps truncated revisions under heavy concurrency; be gentle.
         "pcloud" => Tuning {
@@ -223,6 +239,7 @@ pub fn tuning_for(backend: &str) -> Tuning {
             checkers: Some(4),
             tpslimit: Some(10.0),
             low_level_retries: RETRIES,
+            ..Tuning::default()
         },
         // OneDrive throttles aggressively on bursts.
         "onedrive" => Tuning {
@@ -230,14 +247,17 @@ pub fn tuning_for(backend: &str) -> Tuning {
             checkers: Some(4),
             tpslimit: Some(10.0),
             low_level_retries: RETRIES,
+            ..Tuning::default()
         },
         // Internxt: slow and resumes poorly; keep it to a trickle so a stall is one file, not
-        // a wedged batch.
+        // a wedged batch. It also cannot set modtimes and has no hash, so WITHOUT size-only rclone
+        // re-uploads every file on every run (it can never tell they are already there).
         "internxt" => Tuning {
             transfers: Some(2),
             checkers: Some(2),
             tpslimit: Some(6.0),
             low_level_retries: RETRIES,
+            size_only: true,
         },
         // Local disk and well-behaved object stores (s3, b2, sftp, ...): just the retry floor.
         _ => Tuning {
@@ -341,6 +361,20 @@ mod tests {
         assert_eq!(t.transfers, Some(4));
         assert_eq!(t.checkers, Some(3));
         assert_eq!(t.tpslimit, Some(4.0));
+    }
+
+    #[test]
+    fn internxt_syncs_by_size_only_to_stop_reuploads() {
+        // Internxt cannot set modtimes and has no hash, so rclone's default comparison re-uploads
+        // every file; size-only stops it. The flag must reach the rc config.
+        let t = tuning_for("internxt");
+        assert!(t.size_only, "internxt must be size-only");
+        let cfg = t.as_rc_config();
+        assert_eq!(cfg["SizeOnly"], true);
+        assert_eq!(cfg["NoUpdateModTime"], true);
+        // A well-behaved backend (s3) keeps rclone's default (modtime/checksum) comparison.
+        assert!(!tuning_for("s3").size_only);
+        assert!(tuning_for("s3").as_rc_config().get("SizeOnly").is_none());
     }
 
     #[test]
