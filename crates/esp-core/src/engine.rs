@@ -100,11 +100,30 @@ impl Rcd {
     /// Drive) is dialed down so a many-small-files run cannot hammer it into the documented
     /// hang. See `tuning`.
     pub fn start_job(&self, job: &Job, group: &str) -> Result<i64> {
+        self.start_job_planned(job, group, None)
+    }
+
+    /// Start `job`, transferring ONLY the files a smart-sync `plan` selected (when given). The
+    /// manifest has already decided those changed, so rclone transfers them unconditionally.
+    pub fn start_job_planned(
+        &self,
+        job: &Job,
+        group: &str,
+        plan: Option<&crate::smart::Plan>,
+    ) -> Result<i64> {
         // Refuse a destructive Mirror whose local source is empty/unmounted, so rclone cannot
         // delete the whole destination to match it. Applies to every run path (manual + scheduled).
         crate::jobs::guard_local_mirror_source(job)?;
         let backend = crate::tuning::backend_of(self.port, job.dst.remote.as_deref());
-        let config = crate::tuning::tuning_for(&backend).as_rc_config();
+        let mut config = crate::tuning::tuning_for(&backend).as_rc_config();
+        let overrides = plan.and_then(crate::smart::rc_overrides);
+        if let Some((_, extra)) = &overrides {
+            if let (serde_json::Value::Object(cfg), serde_json::Value::Object(extra)) =
+                (&mut config, extra)
+            {
+                cfg.extend(extra.clone());
+            }
+        }
         let mut params = serde_json::json!({
             "srcFs": job.src.fs(),
             "dstFs": job.dst.fs(),
@@ -115,6 +134,9 @@ impl Rcd {
             if !cfg.is_empty() {
                 obj.insert("_config".into(), config.clone());
             }
+        }
+        if let (Some(obj), Some((filter, _))) = (params.as_object_mut(), &overrides) {
+            obj.insert("_filter".into(), filter.clone());
         }
         let reply = self.rc(job.mode.rc_command(), params)?;
         reply

@@ -16,6 +16,7 @@ notify = "6"
 # OS keyring for credentials (restic repo passwords). Pure-Rust Secret Service backend (no libsecret
 # C dependency), so the AppImage stays self-contained. macOS/Windows backends added when those land.
 keyring = { version = "3", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.177"

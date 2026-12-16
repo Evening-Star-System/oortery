@@ -6,9 +6,11 @@
 
 use crate::Ui;
 use adw::prelude::*;
+use esp_core::smart::{Plan, Prepared};
 use esp_core::{Endpoint, Job, JobStats, SyncMode};
 use gtk::glib;
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -202,9 +204,20 @@ fn job_row(ui: &Rc<Ui>, job: Job) -> adw::ActionRow {
     run.add_css_class("flat");
     row.add_suffix(&run);
 
-    // Edit / Delete menu.
+    // Edit / Delete menu, plus (for syncs the manifest handles) a quiet "Re-check" that compares
+    // against a fresh listing of the destination, for peace of mind.
     let (menu, edit_btn, del_btn, pop) = row_menu();
     row.add_suffix(&menu);
+    let recheck_btn = gtk::Button::with_label("Re-check destination");
+    recheck_btn.add_css_class("flat");
+    recheck_btn.set_tooltip_text(Some(
+        "Look at what is really on the destination and re-send anything missing",
+    ));
+    if esp_core::smart::applies(&job) {
+        if let Some(b) = pop.child().and_then(|c| c.downcast::<gtk::Box>().ok()) {
+            b.prepend(&recheck_btn);
+        }
+    }
     {
         let (ui_e, job_e, pop_e) = (ui.clone(), job.clone(), pop.clone());
         edit_btn.connect_clicked(move |_| {
@@ -234,6 +247,30 @@ fn job_row(ui: &Rc<Ui>, job: Job) -> adw::ActionRow {
     let running: Rc<RefCell<Option<(u16, String)>>> = Rc::new(RefCell::new(None));
     let paused = Rc::new(Cell::new(false));
 
+    {
+        let (ui_k, job_k, base_k, row_k, bar_k, run_k, running_k, paused_k, pop_k) = (
+            ui.clone(),
+            job.clone(),
+            base_subtitle.clone(),
+            row.clone(),
+            bar.clone(),
+            run.clone(),
+            running.clone(),
+            paused.clone(),
+            pop.clone(),
+        );
+        recheck_btn.connect_clicked(move |_| {
+            pop_k.popdown();
+            if running_k.borrow().is_some() {
+                ui_k.toast(&format!("{} is already running", job_k.name));
+                return;
+            }
+            run_job(
+                &ui_k, &job_k, &base_k, &row_k, &bar_k, &run_k, &running_k, &paused_k, true,
+            );
+        });
+    }
+
     let ui2 = ui.clone();
     let row2 = row.clone();
     let bar2 = bar.clone();
@@ -257,16 +294,66 @@ fn job_row(ui: &Rc<Ui>, job: Job) -> adw::ActionRow {
                 &run2,
                 &running2,
                 &paused2,
+                false,
             );
         }
     });
     row
 }
 
+/// Plan a run on a worker thread (walk the source, consult the manifest, maybe list the remote), then
+/// hand the result back on the main loop. Planning touches the disk and possibly the network, so it
+/// must never run on the GTK thread (that is the freeze this app already fixed once).
+fn plan_then(
+    port: u16,
+    job: &Job,
+    tag: &str,
+    force: bool,
+    on_ready: impl FnOnce(Prepared) + 'static,
+) {
+    let (tx, rx) = async_channel::bounded(1);
+    let (job_t, tag_t) = (job.clone(), tag.to_string());
+    std::thread::spawn(move || {
+        let _ = tx.send_blocking(esp_core::smart::prepare(port, &job_t, &tag_t, force));
+    });
+    glib::spawn_future_local(async move {
+        let prepared = rx.recv().await.unwrap_or_else(|_| {
+            Prepared::Passthrough("the planner thread ended unexpectedly".into())
+        });
+        on_ready(prepared);
+    });
+}
+
+/// Start rclone for a prepared run: only the planned files for a smart plan, the plain job otherwise.
+fn start_prepared(
+    rcd: &esp_core::Rcd,
+    job: &Job,
+    group: &str,
+    plan: Option<&Plan>,
+) -> anyhow::Result<i64> {
+    rcd.start_job_planned(job, group, plan)
+}
+
+/// Record a finished smart run in the manifest, off the main thread (it may ask rclone which files
+/// made it, which is a blocking subprocess call). A successful run stamps every planned file; a
+/// failed or paused one stamps only what rclone confirms, so the rest simply go again next time.
+fn commit_plan(plan: Plan, port: u16, group: String, success: bool) {
+    std::thread::spawn(move || {
+        let ok = if success {
+            HashSet::new()
+        } else {
+            esp_core::smart::transferred_ok(port, &group)
+        };
+        if let Err(e) = esp_core::smart::commit(&plan, success, &ok) {
+            esp_core::diag::error(format!("sync manifest update failed: {e:#}"));
+        }
+    });
+}
+
 /// Start a job on the daemon and poll its progress into the row until it finishes. While it runs, the
 /// Run button becomes a Pause for THIS upload (`running` holds its port+group); a user pause sets
 /// `paused` so the finish reads as "paused", not "failed", and the button returns to a play icon that
-/// resumes (rclone skips files already copied).
+/// resumes. `force_recheck` is the row's "Re-check": compare against a fresh remote listing.
 #[allow(clippy::too_many_arguments)]
 fn run_job(
     ui: &Rc<Ui>,
@@ -277,10 +364,18 @@ fn run_job(
     run: &gtk::Button,
     running: &Rc<RefCell<Option<(u16, String)>>>,
     paused: &Rc<Cell<bool>>,
+    force_recheck: bool,
 ) {
+    // One run per job at a time, shared with the scheduler and live sync, so a click during a
+    // scheduled run cannot start a duplicate against the same destination.
+    if !ui.running_jobs.borrow_mut().insert(job.id.clone()) {
+        ui.toast(&format!("{} is already running", job.name));
+        return;
+    }
     let rcd = match ui.ensure_rcd() {
         Ok(r) => r,
         Err(e) => {
+            ui.running_jobs.borrow_mut().remove(&job.id);
             ui.fail("Could not start the engine", &format!("{e}"));
             return;
         }
@@ -288,26 +383,132 @@ fn run_job(
     let seq = ui.run_seq.get() + 1;
     ui.run_seq.set(seq);
     let group = format!("esp/{}/{seq}", job.id);
-    let jobid = match rcd.start_job(job, &group) {
-        Ok(id) => id,
-        Err(e) => {
-            // The cached daemon may have died; drop it so the next run respawns a fresh one.
-            *ui.rcd.borrow_mut() = None;
-            ui.toast(&format!("Could not start the sync: {e}"));
-            return;
-        }
-    };
 
+    // Checking phase: the button waits, the bar pulses, the row says what is happening. It counts as
+    // active, so another sync finishing cannot rebuild the list (and this row) out from under it.
+    ui.active_syncs.set(ui.active_syncs.get() + 1);
+    ui.refresh_active_count();
+    run.set_sensitive(false);
+    run.set_tooltip_text(Some("Checking for changes\u{2026}"));
+    bar.set_visible(true);
+    bar.pulse();
+    row.set_subtitle(if force_recheck {
+        "Re-checking the destination\u{2026}"
+    } else {
+        "Checking for changes\u{2026}"
+    });
+
+    let (ui_r, job_r, base_r, row_r, bar_r, run_r, running_r, paused_r) = (
+        ui.clone(),
+        job.clone(),
+        base_subtitle.to_string(),
+        row.clone(),
+        bar.clone(),
+        run.clone(),
+        running.clone(),
+        paused.clone(),
+    );
+    plan_then(
+        rcd.port(),
+        job,
+        &group.clone(),
+        force_recheck,
+        move |prepared| {
+            let reset_idle = |msg: &str| {
+                ui_r.running_jobs.borrow_mut().remove(&job_r.id);
+                ui_r.active_syncs
+                    .set(ui_r.active_syncs.get().saturating_sub(1));
+                ui_r.refresh_active_count();
+                run_r.set_sensitive(true);
+                run_r.set_tooltip_text(Some("Run this sync now"));
+                bar_r.set_visible(false);
+                row_r.set_subtitle(&base_r);
+                ui_r.toast(msg);
+            };
+            let plan = match prepared {
+                Prepared::Smart(p) if p.is_noop() => {
+                    esp_core::smart::discard(&p);
+                    let _ = esp_core::runlog::record_success("sync", &job_r.id);
+                    esp_core::runlog::record_outcome("sync", &job_r.id, true);
+                    reset_idle(&format!("{}: {}", job_r.name, p.summary()));
+                    refresh_if_idle(&ui_r);
+                    return;
+                }
+                Prepared::Smart(p) => Some(p),
+                Prepared::Passthrough(why) => {
+                    esp_core::diag::info(format!(
+                        "sync '{}' using plain compare: {why}",
+                        job_r.name
+                    ));
+                    None
+                }
+            };
+            let Some(rcd) = ui_r.rcd.borrow().as_ref().cloned() else {
+                if let Some(p) = &plan {
+                    esp_core::smart::discard(p);
+                }
+                reset_idle("The engine stopped before the sync could start");
+                return;
+            };
+            let jobid = match start_prepared(&rcd, &job_r, &group, plan.as_ref()) {
+                Ok(id) => id,
+                Err(e) => {
+                    if let Some(p) = &plan {
+                        esp_core::smart::discard(p);
+                    }
+                    // The cached daemon may have died; drop it so the next run respawns a fresh one.
+                    *ui_r.rcd.borrow_mut() = None;
+                    reset_idle(&format!("Could not start the sync: {e}"));
+                    return;
+                }
+            };
+            if let Some(p) = &plan {
+                ui_r.toast(&format!("{}: {}", job_r.name, p.summary()));
+            }
+            poll_run(
+                &ui_r,
+                &job_r,
+                &base_r,
+                &row_r,
+                &bar_r,
+                &run_r,
+                &running_r,
+                &paused_r,
+                rcd.port(),
+                group,
+                jobid,
+                plan,
+            );
+        },
+    );
+}
+
+/// Poll a started run into its row until it finishes, then record the outcome (and the manifest).
+#[allow(clippy::too_many_arguments)]
+fn poll_run(
+    ui: &Rc<Ui>,
+    job: &Job,
+    base_subtitle: &str,
+    row: &adw::ActionRow,
+    bar: &gtk::ProgressBar,
+    run: &gtk::Button,
+    running: &Rc<RefCell<Option<(u16, String)>>>,
+    paused: &Rc<Cell<bool>>,
+    port: u16,
+    group: String,
+    jobid: i64,
+    plan: Option<Plan>,
+) {
     paused.set(false);
-    *running.borrow_mut() = Some((rcd.port(), group.clone()));
+    *running.borrow_mut() = Some((port, group.clone()));
     // The button now PAUSES this upload (it stays sensitive, unlike before).
+    run.set_sensitive(true);
     run.set_icon_name("media-playback-pause-symbolic");
     run.set_tooltip_text(Some("Pause this upload"));
     bar.set_visible(true);
     bar.set_fraction(0.0);
     row.set_subtitle("Starting...");
-    ui.active_syncs.set(ui.active_syncs.get() + 1);
-    ui.refresh_active_count();
+    // (Already counted active since the checking phase began in run_job.)
 
     let ui_p = ui.clone();
     let row_p = row.clone();
@@ -318,8 +519,13 @@ fn run_job(
     let base = base_subtitle.to_string();
     let name = job.name.clone();
     let job_id = job.id.clone();
+    let mut plan = plan;
     glib::timeout_add_local(Duration::from_millis(250), move || {
         let Some(rcd) = ui_p.rcd.borrow().as_ref().cloned() else {
+            ui_p.running_jobs.borrow_mut().remove(&job_id);
+            if let Some(p) = plan.take() {
+                esp_core::smart::discard(&p);
+            }
             return glib::ControlFlow::Break;
         };
         let stats = rcd.job_stats(&group);
@@ -335,6 +541,7 @@ fn run_job(
         let done = |message: String| {
             // Back to a resume-able play button, no longer mid-run.
             *running_p.borrow_mut() = None;
+            ui_p.running_jobs.borrow_mut().remove(&job_id);
             run_p.set_sensitive(true);
             run_p.set_icon_name("media-playback-start-symbolic");
             run_p.set_tooltip_text(Some("Run this sync now"));
@@ -348,6 +555,9 @@ fn run_job(
 
         match rcd.job_status(jobid) {
             Ok(st) if st.finished => {
+                if let Some(p) = plan.take() {
+                    commit_plan(p, rcd.port(), group.clone(), st.success);
+                }
                 // Check success first: if the job actually completed, report that even if the user
                 // clicked Pause in the brief window before this poll saw it finish.
                 if st.success {
@@ -370,6 +580,9 @@ fn run_job(
             }
             Ok(_) => glib::ControlFlow::Continue,
             Err(e) => {
+                if let Some(p) = plan.take() {
+                    esp_core::smart::discard(&p);
+                }
                 done(format!("{name} lost contact with the engine: {e}"));
                 glib::ControlFlow::Break
             }
@@ -475,56 +688,95 @@ fn refresh_if_idle(ui: &Rc<Ui>) {
     }
 }
 
-/// Run a job from the scheduler, with no row to drive. Starts it on the daemon and reports the
-/// outcome by toast; the Activity page shows live progress. Keeps the active-sync count honest.
+/// Run a job from the scheduler, with no row to drive. Plans it off-thread, starts it on the daemon,
+/// and reports the outcome by toast; the Activity page shows live progress. Keeps the active-sync
+/// count honest.
 pub(crate) fn run_detached(ui: &Rc<Ui>, job: &Job) {
-    // Never overlap a detached run with itself: a slow scheduled job on its next tick, or a live job
-    // re-triggered while still running, is skipped until the current run finishes. The guard is
-    // cleared on completion (or on the early-return paths below).
+    // Never overlap a run with itself: a slow scheduled job on its next tick, a live job re-triggered
+    // while still running, or a manual run in progress, is skipped until the current run finishes.
     if !ui.running_jobs.borrow_mut().insert(job.id.clone()) {
         return;
     }
-    let clear_guard = {
-        let (ui_g, id_g) = (ui.clone(), job.id.clone());
-        move || {
-            ui_g.running_jobs.borrow_mut().remove(&id_g);
-        }
-    };
     let rcd = match ui.ensure_rcd() {
         Ok(r) => r,
         Err(e) => {
             ui.toast(&format!("Scheduled sync could not start the engine: {e}"));
-            clear_guard();
+            ui.running_jobs.borrow_mut().remove(&job.id);
             return;
         }
     };
     let seq = ui.run_seq.get() + 1;
     ui.run_seq.set(seq);
     let group = format!("oortery/{}/{seq}", job.id);
-    let jobid = match rcd.start_job(job, &group) {
-        Ok(id) => id,
-        Err(e) => {
-            *ui.rcd.borrow_mut() = None;
-            ui.toast(&format!(
-                "Scheduled sync '{}' could not start: {e}",
-                job.name
-            ));
-            clear_guard();
+    let (ui_r, job_r) = (ui.clone(), job.clone());
+    plan_then(rcd.port(), job, &group.clone(), false, move |prepared| {
+        let clear = || {
+            ui_r.running_jobs.borrow_mut().remove(&job_r.id);
+        };
+        let plan = match prepared {
+            Prepared::Smart(p) if p.is_noop() => {
+                // Nothing changed: a quiet success, no toast (live sync would otherwise chatter).
+                esp_core::smart::discard(&p);
+                let _ = esp_core::runlog::record_success("sync", &job_r.id);
+                esp_core::runlog::record_outcome("sync", &job_r.id, true);
+                clear();
+                return;
+            }
+            Prepared::Smart(p) => Some(p),
+            Prepared::Passthrough(why) => {
+                esp_core::diag::info(format!("sync '{}' using plain compare: {why}", job_r.name));
+                None
+            }
+        };
+        let Some(rcd) = ui_r.rcd.borrow().as_ref().cloned() else {
+            if let Some(p) = &plan {
+                esp_core::smart::discard(p);
+            }
+            clear();
             return;
-        }
-    };
-    ui.active_syncs.set(ui.active_syncs.get() + 1);
-    ui.refresh_active_count();
-    ui.toast(&format!("Scheduled sync '{}' started", job.name));
+        };
+        let jobid = match start_prepared(&rcd, &job_r, &group, plan.as_ref()) {
+            Ok(id) => id,
+            Err(e) => {
+                if let Some(p) = &plan {
+                    esp_core::smart::discard(p);
+                }
+                *ui_r.rcd.borrow_mut() = None;
+                ui_r.toast(&format!(
+                    "Scheduled sync '{}' could not start: {e}",
+                    job_r.name
+                ));
+                clear();
+                return;
+            }
+        };
+        ui_r.active_syncs.set(ui_r.active_syncs.get() + 1);
+        ui_r.refresh_active_count();
+        let started = match &plan {
+            Some(p) => format!("Sync '{}': {}", job_r.name, p.summary()),
+            None => format!("Scheduled sync '{}' started", job_r.name),
+        };
+        ui_r.toast(&started);
+        poll_detached(&ui_r, &job_r, group, jobid, plan);
+    });
+}
 
-    let (ui_p, name, job_id, group_p) = (ui.clone(), job.name.clone(), job.id.clone(), group);
+fn poll_detached(ui: &Rc<Ui>, job: &Job, group: String, jobid: i64, plan: Option<Plan>) {
+    let (ui_p, name, job_id) = (ui.clone(), job.name.clone(), job.id.clone());
+    let mut plan = plan;
     glib::timeout_add_local(Duration::from_millis(400), move || {
         let Some(rcd) = ui_p.rcd.borrow().as_ref().cloned() else {
             ui_p.running_jobs.borrow_mut().remove(&job_id);
+            if let Some(p) = plan.take() {
+                esp_core::smart::discard(&p);
+            }
             return glib::ControlFlow::Break;
         };
         match rcd.job_status(jobid) {
             Ok(st) if st.finished => {
+                if let Some(p) = plan.take() {
+                    commit_plan(p, rcd.port(), group.clone(), st.success);
+                }
                 ui_p.running_jobs.borrow_mut().remove(&job_id);
                 let left = ui_p.active_syncs.get().saturating_sub(1);
                 ui_p.active_syncs.set(left);
@@ -533,7 +785,7 @@ pub(crate) fn run_detached(ui: &Rc<Ui>, job: &Job) {
                 if st.success {
                     let _ = esp_core::runlog::record_success("sync", &job_id);
                     // Tally what this scheduled sync moved to safety.
-                    let moved = rcd.job_stats(&group_p).bytes.max(0) as u64;
+                    let moved = rcd.job_stats(&group).bytes.max(0) as u64;
                     let _ = esp_core::record_protected(moved);
                     ui_p.toast(&format!("Scheduled '{name}' finished"));
                 } else {
@@ -545,6 +797,9 @@ pub(crate) fn run_detached(ui: &Rc<Ui>, job: &Job) {
             Ok(_) => glib::ControlFlow::Continue,
             Err(_) => {
                 ui_p.running_jobs.borrow_mut().remove(&job_id);
+                if let Some(p) = plan.take() {
+                    esp_core::smart::discard(&p);
+                }
                 glib::ControlFlow::Break
             }
         }
