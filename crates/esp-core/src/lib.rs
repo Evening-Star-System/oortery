@@ -16,6 +16,7 @@ pub mod dashboard;
 pub mod desktop;
 pub mod diag;
 pub mod engine;
+pub mod glance;
 pub mod heal;
 pub mod jobs;
 pub mod lock;
@@ -45,8 +46,8 @@ pub use backups::{
 pub use dashboard::{ago, summary, Health, Summary};
 pub use engine::{
     activity, clear_orphaned_mounts, is_mounted, list_dirs, list_mounts, mount, mounted_among,
-    rc_at, refresh_vfs, set_transfer_rate, stop_group, unmount, Activity, DirEntry, Direction,
-    JobStats, JobStatus, Mount, Rcd, Transfer,
+    rc_at, refresh_vfs, set_transfer_rate, stop_group, try_activity, unmount, Activity, DirEntry,
+    Direction, JobStats, JobStatus, Mount, Rcd, Transfer,
 };
 pub use heal::heal_retired_settings;
 pub use jobs::{

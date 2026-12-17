@@ -44,6 +44,7 @@ pub struct Ui {
     pub backups_list: gtk::ListBox,
     pub activity_list: gtk::ListBox,
     pub activity_speed: gtk::Label,
+    pub activity_summary: activity::Summary,
     pub active_label: gtk::Label,
     // Overview health banner + freshness/coverage tiles (status-first, per the dashboard research).
     pub health_banner: gtk::Box,
@@ -602,7 +603,8 @@ fn build_ui(app: &adw::Application) {
     let (mounts_widget, mounts_list) = mounts::page();
     let peers_pg = peers::page();
     let (backups_widget, backups_list, new_backup_btn) = backups::page();
-    let (activity_widget, activity_speed, activity_list, activity_pause) = activity::page();
+    let (activity_widget, activity_speed, activity_list, activity_pause, activity_summary) =
+        activity::page();
     stack.add_named(&overview, Some("overview"));
     stack.add_named(&remotes_widget, Some("remotes"));
     stack.add_named(&syncs_widget, Some("syncs"));
@@ -837,6 +839,7 @@ fn build_ui(app: &adw::Application) {
         backups_list,
         activity_list,
         activity_speed,
+        activity_summary,
         active_label: ov.active,
         health_banner: ov.health_banner,
         health_icon: ov.health_icon,

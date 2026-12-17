@@ -5,6 +5,17 @@
 
 ---
 
+2026-12-17 Status at a glance: the tray menu now opens with two status lines (for example "Uploading
+11 files to Internxt, 5%" and "1.2 GB of 23.5 GB sent", or "All caught up"), also shown as its tooltip,
+above Open and Quit. Activity shows the same lines above the list, an overall bar for files saved into
+mounted folders, and a percentage beside each file. The overall percentage covers only mounted-folder
+uploads (the only batch whose full size is known), never reads 100% while a file is still going, does
+not count a failed check or an unmounted folder as progress, and counts a file waiting to retry as
+nothing sent. Syncs to Internxt now show bytes really sent rather than bytes read ahead. Files:
+crates/esp-core/src/glance.rs (new), crates/esp-core/src/engine.rs, crates/esp-core/src/lib.rs,
+crates/esp-core/tests/mount_quit.rs, crates/esp/src/activity.rs, crates/esp/src/tray.rs,
+crates/esp/src/main.rs.
+
 2026-12-16 Mounts: quitting no longer throws away files still uploading from a mounted folder. Quit,
 the tray's Quit and the close button first check what each mount still has to upload (and what is still
 being copied in); if anything is pending, the user chooses Finish in Background (Oortery hides and closes

@@ -114,6 +114,22 @@ fn uploads_are_seen_drained_and_the_daemon_stops_clean() {
     assert_eq!(s.name, "Cloud");
     assert_eq!(s.queued[0].name, "movie.bin");
     assert_eq!(s.queued[0].size, 40_000_000);
+    // The core/stats transfer for this upload carries the queue's name, and the glance matcher
+    // assigns it to this folder. Record the fs strings rclone reports for an alias remote.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let t = loop {
+        let act = esp_core::try_activity(port).expect("core/stats answers");
+        if let Some(t) = act.transfers.into_iter().find(|t| t.is_mount_upload()) {
+            break t;
+        }
+        assert!(Instant::now() < deadline, "upload never showed in core/stats");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    eprintln!("captured srcFs={:?} dstFs={:?} mountFs={:?}", t.src_fs, t.dst_fs, s.fs);
+    assert_eq!(t.name, "movie.bin");
+    let checks = check_mounts(port).unwrap();
+    let m = esp_core::glance::match_mount(&t, &checks).expect("matched to its folder");
+    assert_eq!(m.mount_point, s.mount_point);
     wait_idle(port, 90);
     assert_eq!(std::fs::read(remote.join("movie.bin")).unwrap(), data);
 

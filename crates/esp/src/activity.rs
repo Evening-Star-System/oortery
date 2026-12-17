@@ -12,7 +12,13 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// Build the Activity page. Returns the page, the total-throughput label, and the list.
-pub fn page() -> (gtk::Widget, gtk::Label, gtk::ListBox, gtk::ToggleButton) {
+pub fn page() -> (
+    gtk::Widget,
+    gtk::Label,
+    gtk::ListBox,
+    gtk::ToggleButton,
+    Summary,
+) {
     let clamp = adw::Clamp::new();
     clamp.set_maximum_size(820);
     let scroll = gtk::ScrolledWindow::new();
@@ -59,17 +65,85 @@ pub fn page() -> (gtk::Widget, gtk::Label, gtk::ListBox, gtk::ToggleButton) {
     list.add_css_class("boxed-list");
     list.set_selection_mode(gtk::SelectionMode::None);
 
+    let summary = Summary::new();
     col.append(&header);
+    col.append(&summary.root);
     col.append(&list);
     scroll.set_child(Some(&col));
     clamp.set_child(Some(&scroll));
-    (clamp.upcast(), speed, list, pause)
+    (clamp.upcast(), speed, list, pause, summary)
+}
+
+/// The one-look status above the list: the same two lines the tray menu shows, plus an overall bar for
+/// files saved into mounted folders (the only batch whose whole size is known).
+#[derive(Clone)]
+pub struct Summary {
+    root: gtk::Box,
+    headline: gtk::Label,
+    detail: gtk::Label,
+    bar: gtk::ProgressBar,
+}
+
+impl Summary {
+    fn new() -> Self {
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        root.set_margin_bottom(8);
+        let headline = gtk::Label::new(Some("Starting"));
+        headline.add_css_class("heading");
+        headline.set_xalign(0.0);
+        headline.set_wrap(true);
+        let detail = gtk::Label::new(None);
+        detail.add_css_class("dim");
+        detail.add_css_class("numeric");
+        detail.set_xalign(0.0);
+        detail.set_wrap(true);
+        let bar = gtk::ProgressBar::new();
+        bar.set_margin_top(4);
+        bar.set_visible(false);
+        root.append(&headline);
+        root.append(&detail);
+        root.append(&bar);
+        Self {
+            root,
+            headline,
+            detail,
+            bar,
+        }
+    }
+
+    fn show(&self, headline: &str, detail: &str, batch: &esp_core::glance::Progress) {
+        self.headline.set_text(headline);
+        self.detail.set_text(detail);
+        match batch.percent {
+            Some(_) if batch.bytes_total > 0 => {
+                let f = (batch.bytes_done as f64 / batch.bytes_total as f64).clamp(0.0, 0.99);
+                self.bar.set_fraction(f);
+                self.bar.set_visible(true);
+            }
+            _ => self.bar.set_visible(false),
+        }
+    }
+}
+
+/// A file row's widgets: the row, its bar, and the percent beside the bar.
+struct RowW {
+    row: adw::ActionRow,
+    bar: gtk::ProgressBar,
+    pct: gtk::Label,
+}
+
+/// Whole percent for a row: never 100 while the row is still on screen (the file is still finishing).
+fn row_percent(frac: Option<f64>) -> Option<String> {
+    frac.map(|f| format!("{}%", ((f * 100.0).floor() as i64).clamp(0, 99)))
 }
 
 /// One off-thread sample of what the engine is doing: the rclone transfer snapshot plus the
 /// Syncthing byte total. Fetched on a worker so the UI thread never blocks on a subprocess.
 struct Sample {
-    act: esp_core::Activity,
+    /// None when the engine did not answer: the sample is skipped rather than read as "idle".
+    act: Option<esp_core::Activity>,
+    /// Whether an engine is running at all.
+    engine: bool,
     p2p_total: Option<i64>,
     /// What each mount still has to upload; refreshed every few seconds, not every tick.
     mounts: Option<Vec<esp_core::pending::MountCheck>>,
@@ -96,7 +170,20 @@ fn mount_upload_view(
     name: &str,
     window: Option<esp_core::tuning::UploadWindow>,
 ) -> (String, Option<f64>) {
-    let lead = format!("Saved to {name} folder, uploading");
+    let (body, frac) = transfer_view(t, window);
+    (
+        format!("Saved to {name} folder, uploading \u{00b7} {body}"),
+        frac,
+    )
+}
+
+/// The subtitle and bar fraction for any transfer. On a backend that counts bytes when it reads them
+/// ahead (Internxt), only the bytes confirmed sent are shown; a single-part upload there has no honest
+/// partial figure, so the bar pulses (`None`).
+fn transfer_view(
+    t: &esp_core::Transfer,
+    window: Option<esp_core::tuning::UploadWindow>,
+) -> (String, Option<f64>) {
     match window {
         Some(w) if w.applies(t.size) => {
             let sent = esp_core::tuning::confirmed_bytes(t.bytes, t.size, w.ahead());
@@ -107,29 +194,37 @@ fn mount_upload_view(
             };
             (
                 format!(
-                    "{lead} \u{00b7} {} of {} sent (sending in parts)",
+                    "{} of {} sent (sending in parts)",
                     syncs::human_bytes(sent),
                     syncs::human_bytes(t.size)
                 ),
                 Some(frac),
             )
         }
-        Some(_) => (format!("{lead} \u{00b7} sending"), None),
+        Some(_) => ("sending".to_string(), None),
         None => (
-            format!("{lead} \u{00b7} {}", transfer_sub(t)),
+            transfer_sub(t),
             Some((t.percentage / 100.0).clamp(0.0, 1.0)),
         ),
     }
 }
 
+/// Bytes of a transfer that really reached the cloud, for the overall figure: the confirmed part on a
+/// read-ahead backend (zero while a single-part upload has no honest figure), else rclone's count.
+fn confirmed_done(t: &esp_core::Transfer, window: Option<esp_core::tuning::UploadWindow>) -> i64 {
+    match window {
+        Some(w) if w.applies(t.size) => {
+            esp_core::tuning::confirmed_bytes(t.bytes, t.size, w.ahead())
+        }
+        Some(_) => 0,
+        None => t.bytes.max(0),
+    }
+}
+
 /// The mount a write-back transfer belongs to: matched by the fs string rclone reports for both.
 fn mount_name_for(t: &esp_core::Transfer, mounts: &[esp_core::pending::MountCheck]) -> String {
-    for m in mounts {
-        if let esp_core::pending::MountCheck::Known(s) = m {
-            if s.fs == t.dst_fs {
-                return s.name.clone();
-            }
-        }
+    if let Some(s) = esp_core::glance::match_mount(t, mounts) {
+        return s.name.clone();
     }
     t.dst_fs
         .split(':')
@@ -177,7 +272,7 @@ pub fn start_polling(ui: &Rc<Ui>) {
                     let check = n % MOUNT_CHECK_EVERY == 0;
                     let windows = windows.clone();
                     std::thread::spawn(move || {
-                        let act = esp_core::activity(port);
+                        let act = esp_core::try_activity(port).ok();
                         let p2p_total = p2p.and_then(|(pt, key, home)| {
                             esp_core::p2p::transfer_bytes_total_at(pt, &key, &home).ok()
                         });
@@ -187,7 +282,9 @@ pub fn start_polling(ui: &Rc<Ui>) {
                             None
                         };
                         let mut known = windows.lock().map(|w| w.clone()).unwrap_or_default();
-                        for t in act.transfers.iter().filter(|t| t.is_mount_upload()) {
+                        // Every destination, not only mounts: a sync to Internxt reads ahead too.
+                        let moving = act.as_ref().map(|a| a.transfers.as_slice()).unwrap_or(&[]);
+                        for t in moving {
                             if !known.contains_key(&t.dst_fs) {
                                 let w = window_for(port, &t.dst_fs);
                                 known.insert(t.dst_fs.clone(), w);
@@ -198,6 +295,7 @@ pub fn start_polling(ui: &Rc<Ui>) {
                         }
                         let _ = tx.send_blocking(Sample {
                             act,
+                            engine: true,
                             p2p_total,
                             mounts,
                             windows: known,
@@ -207,7 +305,8 @@ pub fn start_polling(ui: &Rc<Ui>) {
                 None => {
                     // No daemon: render idle without any subprocess call.
                     let _ = tx.send_blocking(Sample {
-                        act: esp_core::Activity::default(),
+                        act: Some(esp_core::Activity::default()),
+                        engine: false,
                         p2p_total: None,
                         mounts: Some(Vec::new()),
                         windows: HashMap::new(),
@@ -219,8 +318,12 @@ pub fn start_polling(ui: &Rc<Ui>) {
     }
 
     // Consumer (main thread): render each sample as it arrives.
-    let rows: Rc<RefCell<HashMap<String, (adw::ActionRow, gtk::ProgressBar)>>> =
-        Rc::new(RefCell::new(HashMap::new()));
+    let rows: Rc<RefCell<HashMap<String, RowW>>> = Rc::new(RefCell::new(HashMap::new()));
+    // The mount batch across samples, and how many samples in a row the engine failed to answer.
+    let tracker = Rc::new(RefCell::new(esp_core::glance::Tracker::new()));
+    let failed = Rc::new(Cell::new(0u32));
+    let trace = std::env::var_os("ESP_GLANCE_TRACE").is_some();
+    let last_status: Rc<RefCell<(String, String)>> = Rc::new(RefCell::new(Default::default()));
     let placeholder: Rc<RefCell<Option<adw::ActionRow>>> = Rc::new(RefCell::new(None));
     // Detect transfers frozen at 0 B/s so a silent hang is visible, not mistaken for slow.
     let stalls = Rc::new(RefCell::new(StallTracker::new(
@@ -236,6 +339,22 @@ pub fn start_polling(ui: &Rc<Ui>) {
     glib::spawn_future_local(async move {
         while let Ok(sample) = rx.recv().await {
             in_flight.set(false);
+            // An unanswered sample is skipped, so a slow or briefly busy engine does not make every
+            // file look finished. Only after several in a row is the engine treated as gone.
+            let idle = esp_core::Activity::default();
+            let act = match &sample.act {
+                Some(a) => {
+                    failed.set(0);
+                    a
+                }
+                None => {
+                    failed.set(failed.get() + 1);
+                    if failed.get() <= 5 {
+                        continue;
+                    }
+                    &idle
+                }
+            };
             if let Some(m) = sample.mounts.clone() {
                 // Anything still to upload: watch it (holds off logout until it drains).
                 if m.iter().any(|c| !c.is_idle()) {
@@ -244,7 +363,6 @@ pub fn start_polling(ui: &Rc<Ui>) {
                 *mounts.borrow_mut() = m;
             }
             let mounts_now = mounts.borrow().clone();
-            let act = &sample.act;
             let stalled = stalls
                 .borrow_mut()
                 .observe(started.elapsed().as_secs_f64(), &act.transfers);
@@ -261,28 +379,34 @@ pub fn start_polling(ui: &Rc<Ui>) {
             for t in &act.transfers {
                 seen.insert(t.name.clone());
                 let is_stalled = stalled.contains(&t.name);
+                let w = sample.windows.get(&t.dst_fs).copied().flatten();
                 let (base, frac) = if t.is_mount_upload() {
-                    let w = sample.windows.get(&t.dst_fs).copied().flatten();
                     mount_upload_view(t, &mount_name_for(t, &mounts_now), w)
                 } else {
-                    (
-                        transfer_sub(t),
-                        Some((t.percentage / 100.0).clamp(0.0, 1.0)),
-                    )
+                    transfer_view(t, w)
                 };
                 let subtitle = if is_stalled {
                     format!("Stalled \u{00b7} no progress \u{00b7} {base}")
                 } else {
                     base
                 };
-                let set_bar = |bar: &gtk::ProgressBar| match frac {
-                    Some(f) => bar.set_fraction(f),
-                    None => bar.pulse(),
+                let set_bar = |bar: &gtk::ProgressBar, pct: &gtk::Label| {
+                    match frac {
+                        Some(f) => bar.set_fraction(f),
+                        None => bar.pulse(),
+                    }
+                    match row_percent(frac) {
+                        Some(p) => {
+                            pct.set_text(&p);
+                            pct.set_visible(true);
+                        }
+                        None => pct.set_visible(false),
+                    }
                 };
-                if let Some((row, bar)) = map.get(&t.name) {
-                    set_bar(bar);
-                    row.set_subtitle(&subtitle);
-                    mark_stalled(row, is_stalled);
+                if let Some(r) = map.get(&t.name) {
+                    set_bar(&r.bar, &r.pct);
+                    r.row.set_subtitle(&subtitle);
+                    mark_stalled(&r.row, is_stalled);
                 } else {
                     let row = adw::ActionRow::builder()
                         .title(&t.name)
@@ -299,11 +423,13 @@ pub fn start_polling(ui: &Rc<Ui>) {
                     let bar = gtk::ProgressBar::new();
                     bar.set_valign(gtk::Align::Center);
                     bar.set_width_request(160);
-                    set_bar(&bar);
+                    let pct = percent_label();
+                    set_bar(&bar, &pct);
+                    row.add_suffix(&pct);
                     row.add_suffix(&bar);
                     ui.activity_list.append(&row);
                     mark_stalled(&row, is_stalled);
-                    map.insert(t.name.clone(), (row, bar));
+                    map.insert(t.name.clone(), RowW { row, bar, pct });
                 }
             }
             // Files saved into a mount that are queued but not moving yet: one row per mount, from the
@@ -315,7 +441,11 @@ pub fn start_polling(ui: &Rc<Ui>) {
                 let moving = act
                     .transfers
                     .iter()
-                    .filter(|t| t.is_mount_upload() && t.dst_fs == st.fs)
+                    .filter(|t| {
+                        t.is_mount_upload()
+                            && esp_core::glance::match_mount(t, &mounts_now)
+                                .is_some_and(|m| m.mount_point == st.mount_point)
+                    })
                     .count();
                 let waiting = st.queued.len().saturating_sub(moving);
                 if waiting == 0 {
@@ -324,9 +454,9 @@ pub fn start_polling(ui: &Rc<Ui>) {
                 let key = format!("\u{0}waiting:{}", st.mount_point);
                 seen.insert(key.clone());
                 let (title, sub) = waiting_text(waiting, &st.name, st.retrying(), st.bytes());
-                if let Some((row, _)) = map.get(&key) {
-                    row.set_title(&title);
-                    row.set_subtitle(&sub);
+                if let Some(r) = map.get(&key) {
+                    r.row.set_title(&title);
+                    r.row.set_subtitle(&sub);
                 } else {
                     let row = adw::ActionRow::builder()
                         .title(&title)
@@ -336,8 +466,10 @@ pub fn start_polling(ui: &Rc<Ui>) {
                     let bar = gtk::ProgressBar::new();
                     bar.set_visible(false);
                     row.add_suffix(&bar);
+                    let pct = percent_label();
+                    pct.set_visible(false);
                     ui.activity_list.append(&row);
-                    map.insert(key, (row, bar));
+                    map.insert(key, RowW { row, bar, pct });
                 }
             }
             // Device-to-device (Syncthing) throughput, shown alongside cloud transfers. We have no
@@ -361,9 +493,9 @@ pub fn start_polling(ui: &Rc<Ui>) {
                     "Device-to-device \u{00b7} {}/s",
                     syncs::human_bytes(p2p_rate)
                 );
-                if let Some((row, bar)) = map.get(&p2p_key) {
-                    row.set_subtitle(&sub);
-                    bar.pulse();
+                if let Some(r) = map.get(&p2p_key) {
+                    r.row.set_subtitle(&sub);
+                    r.bar.pulse();
                 } else {
                     let row = adw::ActionRow::builder()
                         .title("Peer sync")
@@ -375,17 +507,82 @@ pub fn start_polling(ui: &Rc<Ui>) {
                     bar.set_width_request(160);
                     bar.pulse();
                     row.add_suffix(&bar);
+                    let pct = percent_label();
+                    pct.set_visible(false);
                     ui.activity_list.append(&row);
-                    map.insert(p2p_key.clone(), (row, bar));
+                    map.insert(p2p_key.clone(), RowW { row, bar, pct });
                 }
             }
 
             // Drop rows for transfers that finished.
             let gone: Vec<String> = map.keys().filter(|k| !seen.contains(*k)).cloned().collect();
             for k in gone {
-                if let Some((row, _)) = map.remove(&k) {
-                    ui.activity_list.remove(&row);
+                if let Some(r) = map.remove(&k) {
+                    ui.activity_list.remove(&r.row);
                 }
+            }
+
+            // One-look status for the page header and the tray, from this same sample.
+            {
+                let mut moving = Vec::new();
+                let mut unmatched = 0usize;
+                let mut other = 0usize;
+                for t in &act.transfers {
+                    if !t.is_mount_upload() {
+                        other += 1;
+                        continue;
+                    }
+                    match esp_core::glance::match_mount(t, &mounts_now) {
+                        Some(m) => moving.push(esp_core::glance::Moving {
+                            mount_point: m.mount_point.clone(),
+                            name: t.name.clone(),
+                            done: confirmed_done(
+                                t,
+                                sample.windows.get(&t.dst_fs).copied().flatten(),
+                            ),
+                        }),
+                        None => unmatched += 1,
+                    }
+                }
+                let batch =
+                    tracker
+                        .borrow_mut()
+                        .observe(sample.mounts.as_deref(), &moving, unmatched);
+                let mut g = esp_core::glance::Glance {
+                    batch,
+                    other_moving: other + unmatched,
+                    jobs_running: ui.active_syncs.get() + ui.active_backups.get(),
+                    peers_active: p2p_rate > 1024,
+                    engine_running: sample.engine,
+                    ..Default::default()
+                };
+                for m in &mounts_now {
+                    match m {
+                        esp_core::pending::MountCheck::Known(st) if st.writers > 0 => {
+                            g.writers += st.writers;
+                            g.writer_folders.push(st.name.clone());
+                        }
+                        esp_core::pending::MountCheck::Unknown { name, .. } => {
+                            g.unchecked.push(name.clone())
+                        }
+                        _ => {}
+                    }
+                }
+                let (headline, detail) = esp_core::glance::summary(&g, syncs::human_bytes);
+                ui.activity_summary.show(&headline, &detail, &g.batch);
+                crate::tray::status(&headline, &detail);
+                let mut last = last_status.borrow_mut();
+                if trace && (last.0 != headline || last.1 != detail) {
+                    esp_core::diag::info(format!(
+                        "glance: {headline} | {detail} | left={} done={} bytes={}/{} pct={:?}",
+                        g.batch.files_left,
+                        g.batch.files_done,
+                        g.batch.bytes_done,
+                        g.batch.bytes_total,
+                        g.batch.percent
+                    ));
+                }
+                *last = (headline, detail);
             }
 
             // Idle placeholder when nothing is moving.
@@ -407,6 +604,17 @@ pub fn start_polling(ui: &Rc<Ui>) {
             }
         }
     });
+}
+
+/// The small percent beside a file's bar: dim, fixed width, digits that do not jiggle.
+fn percent_label() -> gtk::Label {
+    let l = gtk::Label::new(None);
+    l.add_css_class("dim");
+    l.add_css_class("numeric");
+    l.set_width_chars(4);
+    l.set_xalign(1.0);
+    l.set_valign(gtk::Align::Center);
+    l
 }
 
 /// Toggle the warning styling on a row whose transfer is stalled, so a frozen transfer reads
@@ -481,6 +689,13 @@ mod tests {
         let (sub, frac) = mount_upload_view(&wb(1_000_000, 50_000_000), "Internxt", w);
         assert!(sub.ends_with("sending"), "{sub}");
         assert_eq!(frac, None);
+    }
+
+    #[test]
+    fn row_percent_never_reads_100_while_on_screen() {
+        assert_eq!(row_percent(Some(0.094)).as_deref(), Some("9%"));
+        assert_eq!(row_percent(Some(1.0)).as_deref(), Some("99%"));
+        assert_eq!(row_percent(None), None);
     }
 
     #[test]

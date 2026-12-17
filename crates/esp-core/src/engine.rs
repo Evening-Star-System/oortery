@@ -809,6 +809,13 @@ pub fn activity(port: u16) -> Activity {
         .unwrap_or_default()
 }
 
+/// Like `activity`, but a failed or unreadable reply is an error rather than "idle", so a caller that
+/// tracks progress over time can skip the sample instead of seeing every file vanish.
+pub fn try_activity(port: u16) -> anyhow::Result<Activity> {
+    let v = rc_at(port, "core/stats", serde_json::json!({}))?;
+    Ok(serde_json::from_value(v)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
