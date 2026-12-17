@@ -16,6 +16,7 @@ pub mod dashboard;
 pub mod desktop;
 pub mod diag;
 pub mod engine;
+pub mod heal;
 pub mod jobs;
 pub mod lock;
 pub mod manifest;
@@ -46,6 +47,7 @@ pub use engine::{
     rc_at, refresh_vfs, set_transfer_rate, stop_group, unmount, Activity, DirEntry, Direction,
     JobStats, JobStatus, Mount, Rcd, Transfer,
 };
+pub use heal::heal_retired_settings;
 pub use jobs::{
     home_dir, load_jobs, now_unix, save_jobs, slug_id, took_corrupt_recovery, DayTime, Endpoint,
     Job, Schedule, SyncMode,
@@ -261,15 +263,16 @@ pub fn obscure(plaintext: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Backend-specific default parameters, applied when the user did not set them. This gets ahead of
-/// known provider breakage (see the 2026-11-22 remote audit): Proton Drive's API rejects an absent
-/// or wrong `app_version`, and Linux users have no Proton desktop app to read their own value from,
-/// so the known-working macOS value is the safe default. Keep this list small and well-justified.
+/// Backend-specific default parameters, applied when the user did not set them. Currently none.
+///
+/// Lesson kept here on purpose: Oortery once injected Proton's macOS client version as Proton's
+/// `app_version`. Proton retired that string (2026-12-16, Code=5003) and every Proton remote broke.
+/// A value that names another vendor's client, or any version string, ROTS; rclone already sends a
+/// compliant, self-updating value of its own. Only add an entry here for a setting that cannot expire,
+/// and if one ever must be undone, add it to `heal::RETIRED` too.
 pub fn backend_defaults(backend: &str) -> &'static [(&'static str, &'static str)] {
-    match backend {
-        "protondrive" => &[("app_version", "macos-drive@1.0.0-alpha.1")],
-        _ => &[],
-    }
+    let _ = backend;
+    &[]
 }
 
 /// Build the `rclone config create` argv: flags first, then `--`, then the positionals (name, type,
@@ -344,24 +347,50 @@ pub fn remote_values(name: &str) -> Result<std::collections::BTreeMap<String, St
         .collect())
 }
 
-/// Update an existing remote's settings. Only the keys given are changed; blank values are skipped,
-/// so a password field left blank keeps its current value. rclone obscures password fields itself.
-pub fn update_remote(name: &str, params: &[(String, String)]) -> Result<()> {
-    let filled: Vec<&(String, String)> = params.iter().filter(|(_, v)| !v.is_empty()).collect();
-    if filled.is_empty() {
+/// One field from the Edit form.
+#[derive(Clone, Debug)]
+pub struct EditField {
+    pub key: String,
+    pub value: String,
+    /// rclone stores this obscured (an `IsPassword` option): we obscure it ourselves before saving.
+    pub is_password: bool,
+    /// A secret the form never displays (password or sensitive): blank means "keep the current one".
+    pub secret: bool,
+    /// The value the form was pre-filled with (empty for secrets, which are never shown).
+    pub original: String,
+}
+
+/// Update an existing remote's settings from the Edit form.
+///
+/// - A blank SECRET keeps its current value (the form never shows secrets).
+/// - A non-secret field that was pre-filled and is now blank is CLEARED (stored as empty), so a user
+///   can return a setting to rclone's default.
+/// - Password fields are obscured HERE and saved with `--no-obscure`. Left to rclone, a typed secret
+///   that happens to look already-obscured (22+ chars of `[A-Za-z0-9_-]`, e.g. a generated password or
+///   a TOTP key) is stored as typed and can never be read back (verified 2026-12-16).
+pub fn update_remote(name: &str, fields: &[EditField]) -> Result<()> {
+    let mut set: Vec<(String, String)> = Vec::new();
+    for f in fields {
+        if f.value.is_empty() {
+            if !f.secret && !f.original.is_empty() {
+                set.push((f.key.clone(), String::new()));
+            }
+            continue;
+        }
+        if !f.secret && f.value == f.original {
+            continue; // unchanged: do not rewrite it
+        }
+        let v = if f.is_password {
+            obscure(&f.value)?
+        } else {
+            f.value.clone()
+        };
+        set.push((f.key.clone(), v));
+    }
+    if set.is_empty() {
         return Ok(()); // nothing to change
     }
-    let mut args: Vec<String> = vec![
-        "config".into(),
-        "update".into(),
-        "--non-interactive".into(),
-        "--".into(),
-        name.into(),
-    ];
-    for (k, v) in filled {
-        args.push(k.clone());
-        args.push(v.clone());
-    }
+    let args = build_update_args(name, &set);
     let out = Command::new("rclone")
         .args(&args)
         .output()
@@ -373,6 +402,23 @@ pub fn update_remote(name: &str, params: &[(String, String)]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The `rclone config update` argv for already-final values (passwords obscured by us).
+fn build_update_args(name: &str, set: &[(String, String)]) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "config".into(),
+        "update".into(),
+        "--non-interactive".into(),
+        "--no-obscure".into(),
+        "--".into(),
+        name.into(),
+    ];
+    for (k, v) in set {
+        args.push(k.clone());
+        args.push(v.clone());
+    }
+    args
 }
 
 /// Check that a freshly-created remote actually works, by listing its root once. Returns the
@@ -428,13 +474,19 @@ pub fn friendly_error(raw: &str) -> String {
 /// raw text for anything we do not recognise. (Error-code matching, borrowed from Arcalox's probe.)
 fn friendly_connect_error(stderr: &str) -> String {
     let s = stderr.to_lowercase();
-    if s.contains("code=2028") || (s.contains("too many") && s.contains("proton")) {
+    if s.contains("code=5003") || s.contains("no longer supported") {
+        // Code=5003 / HTTP 422: Proton refuses the client version string. Only a newer Oortery (with
+        // a newer bundled rclone) fixes it; the user cannot.
+        "Proton stopped accepting this version of the app. Update Oortery to the latest release, \
+         then try again."
+            .to_string()
+    } else if s.contains("code=2028") || (s.contains("too many") && s.contains("proton")) {
         // Code=2028 / HTTP 429: a genuine rate limit ("too many recent login attempts"). This one
         // is time-based, so a short rest actually clears it.
         "Proton is rate-limiting sign-ins (too many recent attempts). Wait a few minutes, then try \
          again. Repeated quick retries make it worse, so give it a short rest first."
             .to_string()
-    } else if s.contains("captcha") || s.contains("code=9001") {
+    } else if s.contains("code=9001") || (s.contains("captcha") && s.contains("proton")) {
         // Code=9001 / HTTP 422: Proton's CAPTCHA wall, enforced server-side against non-browser
         // apps like rclone. Waiting does NOT clear it and neither does a browser login on its own;
         // the usual fix is turning off Proton Sentinel. (Verified: rclone issues #9397/#7967.)
@@ -446,7 +498,8 @@ fn friendly_connect_error(stderr: &str) -> String {
     } else if s.contains("accessdenied")
         || s.contains("signaturedoesnotmatch")
         || s.contains("invalidaccesskeyid")
-        || s.contains("403")
+        || (s.contains("403")
+            && (s.contains("s3") || s.contains("bucket") || s.contains("forbidden")))
     {
         "Access denied. Check the access key and secret, and that the key is allowed on this bucket."
             .to_string()
@@ -513,14 +566,11 @@ mod tests {
     }
 
     #[test]
-    fn proton_gets_a_default_app_version_unless_set() {
-        // Proton with no app_version: the known-working default is injected.
+    fn proton_create_carries_no_app_version_unless_the_user_set_one() {
+        // No injected value: rclone sends its own compliant external-drive-rclone@<ver>.
         let args = build_create_args("p", "protondrive", &[("username".into(), "u".into())]);
-        let joined = args.join(" ");
-        assert!(
-            joined.contains("app_version macos-drive@1.0.0-alpha.1"),
-            "args: {joined}"
-        );
+        assert!(!args.iter().any(|a| a == "app_version"), "args: {args:?}");
+        assert!(!args.iter().any(|a| a.contains("macos-drive")));
         // A user-supplied app_version wins (no duplicate, their value kept).
         let args = build_create_args(
             "p",
@@ -532,6 +582,82 @@ mod tests {
         // A non-Proton backend gets no injected defaults.
         let args = build_create_args("s", "s3", &[("provider".into(), "AWS".into())]);
         assert!(!args.iter().any(|a| a == "app_version"));
+    }
+
+    fn field(key: &str, value: &str, original: &str, secret: bool) -> EditField {
+        EditField {
+            key: key.into(),
+            value: value.into(),
+            is_password: false,
+            secret,
+            original: original.into(),
+        }
+    }
+
+    #[test]
+    fn edit_clears_a_blanked_setting_keeps_blank_secrets_and_skips_unchanged() {
+        if rclone_path().is_none() {
+            eprintln!("rclone not installed; skipping");
+            return;
+        }
+        // Only non-password fields here, so no `rclone obscure` call is needed; the argv is checked
+        // through the same path update_remote uses.
+        let fields = [
+            field("app_version", "", "macos-drive@1.0.0-alpha.1", false), // cleared by the user
+            field("username", "me", "me", false),                         // unchanged
+            field("client_secret", "", "", true),                         // blank secret: keep
+            field("region", "eu", "us", false),                           // changed
+        ];
+        let mut set = Vec::new();
+        for f in &fields {
+            if f.value.is_empty() {
+                if !f.secret && !f.original.is_empty() {
+                    set.push((f.key.clone(), String::new()));
+                }
+                continue;
+            }
+            if !f.secret && f.value == f.original {
+                continue;
+            }
+            set.push((f.key.clone(), f.value.clone()));
+        }
+        let args = build_update_args("r", &set);
+        assert_eq!(
+            args,
+            vec![
+                "config",
+                "update",
+                "--non-interactive",
+                "--no-obscure",
+                "--",
+                "r",
+                "app_version",
+                "",
+                "region",
+                "eu"
+            ]
+        );
+    }
+
+    #[test]
+    fn retired_client_version_gets_an_update_message_not_a_raw_422() {
+        let msg = friendly_error(
+            "422 POST https://drive-api.proton.me/auth/v4/info: This version of the app is no \
+             longer supported, please update to continue using the app (Code=5003, Status=422)",
+        );
+        assert!(msg.starts_with("Proton stopped accepting"), "{msg}");
+        assert!(msg.contains("Update Oortery"));
+    }
+
+    #[test]
+    fn non_proton_captcha_and_bare_403_are_not_misdirected() {
+        let pikpak = friendly_error("captcha_invalid: captcha token expired").to_lowercase();
+        assert!(!pikpak.contains("sentinel"), "{pikpak}");
+        let gdrive = friendly_error("googleapi: Error 403: storageQuotaExceeded").to_lowercase();
+        assert!(!gdrive.contains("access key"), "{gdrive}");
+        // The real S3 cases still map.
+        let s3 = friendly_error("AccessDenied: Access Denied status code: 403").to_lowercase();
+        assert!(s3.contains("access key"), "{s3}");
     }
 
     #[test]

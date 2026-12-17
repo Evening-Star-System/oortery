@@ -968,6 +968,13 @@ fn build_ui(app: &adw::Application) {
     // where there is no tray host, e.g. GNOME without the AppIndicator extension).
     tray::setup(&ui);
 
+    // Repair settings an older Oortery wrote that have since gone bad (e.g. a retired Proton client
+    // version), BEFORE anything connects, so no mount or sync races the old value. Local only (two
+    // quick rclone config calls), independent of whether anything is remembered as mounted.
+    for line in esp_core::heal_retired_settings() {
+        esp_core::diag::info(line);
+    }
+
     // Bring back whatever the user left mounted last time, so "stay mounted" survives restarts and
     // logins (paired with Start-at-login in Preferences). Quiet and best-effort; a no-op if nothing
     // was mounted.

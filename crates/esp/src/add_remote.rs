@@ -84,8 +84,9 @@ fn provider_card(icon: &str, title: &str, desc: &str) -> gtk::Button {
 fn backend_hint(backend: &str) -> Option<&'static str> {
     match backend {
         "protondrive" => Some(
-            "If you use two-factor authentication, put your current 6-digit code in the 2fa field. \
-             A separate mailbox password (two-password accounts) goes under Advanced settings. If \
+            "If you use two-factor authentication, put your authenticator's secret key in \
+             otp_secret_key (Advanced settings) so Oortery can sign in again on its own later; a \
+             one-time 6-digit code in the 2fa field only works once. A separate mailbox password (two-password accounts) goes under Advanced settings. If \
              sign-in keeps failing with a CAPTCHA or security block, turn off Proton Sentinel in \
              your Proton account (Settings, then Security): it blocks non-browser apps like this \
              one. Sign in once at proton.me in a browser first, then try again here.",
@@ -661,7 +662,8 @@ pub fn present_edit(ui: &Rc<Ui>, name: &str) {
     if let Some(hint) = backend_hint(&provider.name) {
         gopts.set_description(Some(hint));
     }
-    let mut fields: Vec<(String, gtk::Editable)> = Vec::new();
+    // (key, editable, is_password, secret, the value it was pre-filled with)
+    let mut fields: Vec<(String, gtk::Editable, bool, bool, String)> = Vec::new();
     let mut add_field = |group: &adw::PreferencesGroup,
                          exp: Option<&adw::ExpanderRow>,
                          o: &esp_core::ProviderOption| {
@@ -684,7 +686,13 @@ pub fn present_edit(ui: &Rc<Ui>, name: &str) {
             }
             row.upcast()
         };
-        fields.push((o.name.clone(), editable));
+        let secret = o.is_password || o.sensitive;
+        let original = if secret {
+            String::new()
+        } else {
+            values.get(&o.name).cloned().unwrap_or_default()
+        };
+        fields.push((o.name.clone(), editable, o.is_password, secret, original));
     };
     for o in provider.basic_options() {
         if o.name == "token" || o.name == "type" {
@@ -717,9 +725,17 @@ pub fn present_edit(ui: &Rc<Ui>, name: &str) {
 
     let (ui2, dlg2, name2) = (ui.clone(), dialog.clone(), name.to_string());
     save.connect_clicked(move |btn| {
-        let params: Vec<(String, String)> = fields
+        let params: Vec<esp_core::EditField> = fields
             .iter()
-            .map(|(k, e)| (k.clone(), e.text().to_string()))
+            .map(
+                |(k, e, is_password, secret, original)| esp_core::EditField {
+                    key: k.clone(),
+                    value: e.text().to_string(),
+                    is_password: *is_password,
+                    secret: *secret,
+                    original: original.clone(),
+                },
+            )
             .collect();
         btn.set_sensitive(false);
         btn.set_label("Saving...");
