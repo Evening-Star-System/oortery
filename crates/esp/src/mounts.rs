@@ -210,12 +210,22 @@ fn mount(ui: &Rc<Ui>, name: &str) {
     let fs_warm = fs.clone();
     let (port, fs, point_t) = (rcd.port(), fs, point.clone());
     std::thread::spawn(move || {
-        let _ = tx.send_blocking(esp_core::mount(port, &fs, &point_t).map_err(|e| e.to_string()));
+        // Check the upload queue the moment the mount is up, before anyone can save into it: rclone
+        // re-queues the previous session's unfinished uploads while mounting, so whatever is queued
+        // now is exactly what is being resumed.
+        let res =
+            esp_core::mount(port, &fs, &point_t).map(|()| {
+                match esp_core::pending::check_mount(port, &point_t) {
+                    Some(esp_core::pending::MountCheck::Known(s)) => s.queued.len(),
+                    _ => 0,
+                }
+            });
+        let _ = tx.send_blocking(res.map_err(|e| e.to_string()));
     });
     let (ui_c, name_c, point_c) = (ui.clone(), name.to_string(), point);
     glib::spawn_future_local(async move {
         match rx.recv().await {
-            Ok(Ok(())) => {
+            Ok(Ok(resumed)) => {
                 // Let the daemon register the mount before we re-query listmounts, so the row
                 // flips to "Unmount" on the first refresh.
                 glib::timeout_future(std::time::Duration::from_millis(500)).await;
@@ -225,6 +235,8 @@ fn mount(ui: &Rc<Ui>, name: &str) {
                 let _ = esp_core::mountkeep::remember(&name_c);
                 refresh(&ui_c);
                 ui_c.toast(&format!("Mounted {name_c} at {point_c}"));
+                // Uploads that did not finish last session are back in the queue: say so.
+                crate::quit::notice_resumed(&ui_c, &name_c, resumed);
                 // Pre-warm the cache in the background: a big folder on a slow backend (Internxt) can
                 // take minutes to list, so do it off the UI thread now, before the user browses, so it
                 // is ready instead of a wait. Best-effort and silent; a failure is logged, not toasted.

@@ -32,10 +32,70 @@ fn rc_secret() -> &'static str {
     })
 }
 
-/// A running `rclone rcd` the app talks to over loopback. Killed on drop.
+/// A running `rclone rcd` the app talks to over loopback. Stopped gracefully (SIGTERM, so rclone
+/// unmounts its mounts) by `shutdown`, or in the background on drop.
 pub struct Rcd {
     port: u16,
+    /// `None` once a `Stopper` has taken it (shutdown started).
+    child: std::cell::RefCell<Option<Child>>,
+}
+
+/// Everything needed to stop a daemon, detached from the (non-Send) `Rcd` so the slow part can run
+/// on a worker thread and never block the UI.
+pub struct Stopper {
+    port: u16,
     child: Child,
+}
+
+impl Stopper {
+    /// Stop the daemon the graceful way and clean up after it. rclone traps SIGTERM and unmounts each
+    /// mount (lib/atexit + mountlib finalise), but it cannot unmount a BUSY mount (a file manager
+    /// open inside it) and then exits leaving a stale FUSE entry. So: note our mount points first,
+    /// SIGTERM, wait up to `grace` (then SIGKILL), and lazily detach any of our points still present.
+    /// Returns how many leftovers it detached.
+    pub fn run(mut self, grace: Duration) -> usize {
+        let points: Vec<String> = rc_at_timeout(
+            self.port,
+            "mount/listmounts",
+            serde_json::json!({}),
+            Duration::from_secs(3),
+        )
+        .ok()
+        .and_then(|v| v.get("mountPoints").and_then(|a| a.as_array()).cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|m| m.get("MountPoint")?.as_str().map(str::to_string))
+        .collect();
+        terminate(&mut self.child, grace);
+        let Some(kernel) = os_mount_points() else {
+            return 0;
+        };
+        points
+            .iter()
+            .filter(|p| kernel.contains(&canonical_mountpoint(Path::new(p))))
+            .filter(|p| lazy_unmount(p))
+            .count()
+    }
+}
+
+/// SIGTERM `child`, reap it within `grace`, else SIGKILL and reap.
+fn terminate(child: &mut Child, grace: Duration) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 impl Rcd {
@@ -63,7 +123,10 @@ impl Rcd {
             });
         }
         let child = cmd.spawn().context("failed to spawn `rclone rcd`")?;
-        let rcd = Rcd { port, child };
+        let rcd = Rcd {
+            port,
+            child: std::cell::RefCell::new(Some(child)),
+        };
         rcd.await_ready()
             .context("rcd did not become ready in time")?;
         Ok(rcd)
@@ -160,10 +223,29 @@ impl Rcd {
     }
 }
 
+impl Rcd {
+    /// Take the daemon out for stopping. `None` if a stop already started (idempotent).
+    pub fn stopper(&self) -> Option<Stopper> {
+        self.child.borrow_mut().take().map(|child| Stopper {
+            port: self.port,
+            child,
+        })
+    }
+
+    /// Stop the daemon gracefully, blocking up to `grace` plus a few seconds. Never call this on the
+    /// UI thread; take a `stopper()` and run it on a worker instead.
+    pub fn shutdown(&self, grace: Duration) -> usize {
+        self.stopper().map(|s| s.run(grace)).unwrap_or(0)
+    }
+}
+
 impl Drop for Rcd {
+    /// Never blocks: the graceful stop runs on a detached worker thread. If the whole process is
+    /// exiting, the kernel's PDEATHSIG (SIGTERM) still reaches the daemon.
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(stopper) = self.stopper() {
+            std::thread::spawn(move || stopper.run(Duration::from_secs(5)));
+        }
     }
 }
 
@@ -246,6 +328,75 @@ pub fn rc_at(port: u16, command: &str, params: serde_json::Value) -> Result<serd
     }
     serde_json::from_slice(&out.stdout)
         .with_context(|| format!("parsing `rclone rc {command}` reply"))
+}
+
+/// `rc_at` with a deadline: a wedged daemon (the known Internxt listing freeze) must not hang the
+/// caller. The `rclone rc` client is killed at the deadline and the call returns Err.
+pub fn rc_at_timeout(
+    port: u16,
+    command: &str,
+    params: serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value> {
+    use std::io::Read;
+    let url = format!("http://127.0.0.1:{port}/");
+    let mut child = Command::new("rclone")
+        .args(["rc", "--url", &url, "--json", &params.to_string(), command])
+        .env("RCLONE_RC_USER", RC_USER)
+        .env("RCLONE_RC_PASS", rc_secret())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to run `rclone rc {command}`"))?;
+    // Drain both pipes on threads so a large reply cannot fill the pipe and block the child.
+    let mut out_pipe = child.stdout.take().context("rc stdout")?;
+    let mut err_pipe = child.stderr.take().context("rc stderr")?;
+    let out_t = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = out_pipe.read_to_end(&mut b);
+        b
+    });
+    let err_t = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = err_pipe.read_to_end(&mut b);
+        b
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("rclone rc {command} timed out after {}s", timeout.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let stdout = out_t.join().unwrap_or_default();
+    let stderr = err_t.join().unwrap_or_default();
+    if !status.success() {
+        bail!(
+            "rclone rc {command} failed: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        );
+    }
+    if stdout.is_empty() {
+        return Ok(serde_json::Value::Null);
+    }
+    serde_json::from_slice(&stdout).with_context(|| format!("parsing `rclone rc {command}` reply"))
+}
+
+/// Does the daemon on `port` still answer (within 3 s)? Blocking; call off the UI thread.
+pub fn is_alive(port: u16) -> bool {
+    rc_at_timeout(
+        port,
+        "rc/noop",
+        serde_json::json!({}),
+        Duration::from_secs(3),
+    )
+    .is_ok()
 }
 
 /// A subdirectory, for the folder browser.
@@ -344,7 +495,7 @@ fn prepare_mountpoint(mount_point: &str) -> Result<()> {
 /// a busy drive). `fusermount` ships with FUSE, which rclone already needs to mount at all; newer
 /// systems name it `fusermount3`. Returns whether a detach succeeded. Harmless when nothing is
 /// mounted there (both programs just error and we return false).
-fn lazy_unmount(mount_point: &str) -> bool {
+pub(crate) fn lazy_unmount(mount_point: &str) -> bool {
     for prog in ["fusermount3", "fusermount"] {
         let ok = Command::new(prog)
             .args(["-u", "-z", mount_point])
@@ -504,7 +655,7 @@ pub fn mounted_among(port: u16, points: &[PathBuf]) -> std::collections::HashSet
 /// style mismatch while staying hang-safe, because a wedged FUSE mount (this project has a known
 /// Internxt large-dir freeze) must never be the thing that blocks a `realpath`. If the parent
 /// cannot be resolved (not created yet), fall back to the path as given.
-fn canonical_mountpoint(point: &Path) -> PathBuf {
+pub(crate) fn canonical_mountpoint(point: &Path) -> PathBuf {
     match (point.parent(), point.file_name()) {
         (Some(parent), Some(leaf)) => std::fs::canonicalize(parent)
             .map(|cp| cp.join(leaf))
@@ -521,7 +672,7 @@ fn canonical_mountpoint(point: &Path) -> PathBuf {
 /// the check). macOS (`getmntinfo`) and Windows (WinFsp) enumeration land in their own platform
 /// slices; the canonical comparison above is already portable, only this enumeration is not.
 #[cfg(target_os = "linux")]
-fn os_mount_points() -> Option<std::collections::HashSet<PathBuf>> {
+pub(crate) fn os_mount_points() -> Option<std::collections::HashSet<PathBuf>> {
     let table = std::fs::read_to_string("/proc/self/mounts").ok()?;
     Some(
         table
@@ -533,7 +684,7 @@ fn os_mount_points() -> Option<std::collections::HashSet<PathBuf>> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn os_mount_points() -> Option<std::collections::HashSet<PathBuf>> {
+pub(crate) fn os_mount_points() -> Option<std::collections::HashSet<PathBuf>> {
     None
 }
 
@@ -580,7 +731,16 @@ pub enum Direction {
 /// Linux is an absolute/relative path (`/home/me`, `./x`); a remote has a `name:` prefix, so a colon
 /// appears in the first path segment and the string does not start with `/`.
 fn fs_is_remote(fs: &str) -> bool {
+    // An on-the-fly local backend (`:local:/path` or `:local{x}:/path`, how rclone names a mount's VFS
+    // cache) is local disk, not a cloud.
+    if is_onthefly_local(fs) {
+        return false;
+    }
     !fs.starts_with('/') && fs.split('/').next().is_some_and(|seg| seg.contains(':'))
+}
+
+fn is_onthefly_local(fs: &str) -> bool {
+    fs.starts_with(":local:") || fs.starts_with(":local{")
 }
 
 /// One file currently being transferred, from `core/stats`'s `transferring` array.
@@ -611,11 +771,22 @@ impl Transfer {
     /// Which way this file is moving, from its source and destination fs. Local to remote is an
     /// upload, remote to local a download, anything else sideways.
     pub fn direction(&self) -> Direction {
+        // A mount writing back is always local cache to cloud, even when the cloud is a wrapper
+        // remote whose fs string rclone reports as a resolved path.
+        if self.is_mount_upload() {
+            return Direction::Upload;
+        }
         match (fs_is_remote(&self.src_fs), fs_is_remote(&self.dst_fs)) {
             (false, true) => Direction::Upload,
             (true, false) => Direction::Download,
             _ => Direction::Sideways,
         }
+    }
+
+    /// A file saved into a mounted folder, now being written back from the mount's local cache to
+    /// the cloud (rclone reports its source as the VFS cache: `:local{..}:<cache dir>/vfs/...`).
+    pub fn is_mount_upload(&self) -> bool {
+        is_onthefly_local(&self.src_fs) && self.src_fs.contains("/vfs/")
     }
 }
 
@@ -685,6 +856,26 @@ mod tests {
         // Remote to remote, and local to local, are sideways.
         assert_eq!(t("gdrive:x", "internxt:x").direction(), Direction::Sideways);
         assert_eq!(t("/a", "/b").direction(), Direction::Sideways);
+    }
+
+    #[test]
+    fn mount_write_back_reads_as_an_upload() {
+        // Captured from rclone 1.76.0 core/stats while a mount wrote a file back.
+        let wb = Transfer {
+            src_fs: ":local{8un-i}:/home/me/.cache/rclone/vfs/Internxt".into(),
+            dst_fs: "Internxt:".into(),
+            ..Default::default()
+        };
+        assert_eq!(wb.direction(), Direction::Upload);
+        assert!(wb.is_mount_upload());
+        let plain = Transfer {
+            src_fs: "/home/me/Movies".into(),
+            dst_fs: "Internxt:Movies".into(),
+            ..Default::default()
+        };
+        assert!(!plain.is_mount_upload());
+        assert!(fs_is_remote("remote:path") && !fs_is_remote("/home/x"));
+        assert!(!fs_is_remote(":local:/tmp/x"));
     }
 
     #[test]

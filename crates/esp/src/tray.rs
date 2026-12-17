@@ -74,12 +74,7 @@ pub fn setup(ui: &Rc<Ui>) {
                     ui.window.set_visible(true);
                     ui.window.present();
                 }
-                TrayMsg::Quit => {
-                    esp_core::desktop::prune_places();
-                    if let Some(app) = ui.window.application() {
-                        app.quit();
-                    }
-                }
+                TrayMsg::Quit => crate::quit::request(&ui),
             }
         }
     });

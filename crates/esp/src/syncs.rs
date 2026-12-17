@@ -456,8 +456,9 @@ fn run_job(
                     if let Some(p) = &plan {
                         esp_core::smart::discard(p);
                     }
-                    // The cached daemon may have died; drop it so the next run respawns a fresh one.
-                    *ui_r.rcd.borrow_mut() = None;
+                    // A job error is this job's error. Forget the daemon only if it really died, so a
+                    // refused sync never takes the mounts and their uploads down with it.
+                    ui_r.forget_rcd_if_dead(&rcd);
                     reset_idle(&format!("Could not start the sync: {e}"));
                     return;
                 }
@@ -741,7 +742,7 @@ pub(crate) fn run_detached(ui: &Rc<Ui>, job: &Job) {
                 if let Some(p) = &plan {
                     esp_core::smart::discard(p);
                 }
-                *ui_r.rcd.borrow_mut() = None;
+                ui_r.forget_rcd_if_dead(&rcd);
                 ui_r.toast(&format!(
                     "Scheduled sync '{}' could not start: {e}",
                     job_r.name

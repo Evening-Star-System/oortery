@@ -22,6 +22,7 @@ pub mod lock;
 pub mod manifest;
 pub mod mountkeep;
 pub mod p2p;
+pub mod pending;
 pub mod portable;
 pub mod preflight;
 pub mod presets;

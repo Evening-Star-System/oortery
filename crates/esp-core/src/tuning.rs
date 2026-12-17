@@ -343,6 +343,97 @@ pub fn backend_from_config(remote: Option<&str>) -> String {
     "crypt".into()
 }
 
+/// Parse an rclone size option the way rclone's SizeSuffix does: a number with an optional unit
+/// `b`/`B` (bytes) or `k`, `M`, `G`, `T`, `P` (binary, 1024-based, with or without a trailing `i`
+/// and `B`). A bare number means KiB. `off` and negatives are None.
+pub fn parse_size_suffix(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let split = s
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(s.len());
+    let (num, unit) = s.split_at(split);
+    let n: f64 = num.parse().ok()?;
+    if n < 0.0 {
+        return None;
+    }
+    let unit = unit.trim_end_matches(['B', 'b']).trim_end_matches('i');
+    let mult: f64 = match unit {
+        "" if s.ends_with(['B', 'b']) && !s.ends_with("iB") && split + 1 == s.len() => 1.0,
+        "" => 1024.0,
+        "k" | "K" => 1024.0,
+        "M" | "m" => 1024f64.powi(2),
+        "G" | "g" => 1024f64.powi(3),
+        "T" | "t" => 1024f64.powi(4),
+        "P" | "p" => 1024f64.powi(5),
+        _ => return None,
+    };
+    Some((n * mult) as i64)
+}
+
+/// How far a buffered multipart upload's byte counter can run ahead of what has really been sent.
+/// rclone counts a chunk when it is read for encryption, before it goes out, and keeps up to
+/// `upload_concurrency` chunks in flight (backend/internxt upload.go, lib/multipart AccountRead), so
+/// on Internxt the progress jumps to 120 MiB at disk speed, then waits. Only multipart uploads
+/// (size >= upload_cutoff) behave this way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UploadWindow {
+    pub chunk: i64,
+    pub concurrency: i64,
+    pub cutoff: i64,
+}
+
+impl UploadWindow {
+    /// The read-ahead in bytes.
+    pub fn ahead(&self) -> i64 {
+        self.chunk.saturating_mul(self.concurrency)
+    }
+    /// A file this size goes through the multipart path.
+    pub fn applies(&self, size: i64) -> bool {
+        size >= self.cutoff
+    }
+}
+
+/// The upload window for a backend, from its defaults (rclone 1.76.0 `rclone help backend internxt`:
+/// chunk_size 30Mi, upload_concurrency 4, upload_cutoff 100Mi) overridden by what the remote's own
+/// config sets (`cfg` = the remote's section, as `config/get` returns it). None for backends whose
+/// counter tracks the network.
+pub fn upload_window(backend: &str, cfg: &serde_json::Value) -> Option<UploadWindow> {
+    let (chunk, concurrency, cutoff) = match backend {
+        "internxt" => (30 * 1024 * 1024, 4, 100 * 1024 * 1024),
+        _ => return None,
+    };
+    let get = |k: &str| {
+        cfg.get(k)
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+    };
+    Some(UploadWindow {
+        chunk: get("chunk_size")
+            .and_then(parse_size_suffix)
+            .unwrap_or(chunk),
+        concurrency: get("upload_concurrency")
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(concurrency),
+        cutoff: get("upload_cutoff")
+            .and_then(parse_size_suffix)
+            .unwrap_or(cutoff),
+    })
+}
+
+/// `upload_window` for a configured remote: its backend and its own settings, read from the daemon.
+/// Blocking (two rc calls); call off the UI thread.
+pub fn upload_window_for_remote(port: u16, remote: &str) -> Option<UploadWindow> {
+    let backend = backend_of(port, Some(remote));
+    let cfg = crate::engine::rc_at(port, "config/get", serde_json::json!({ "name": remote }))
+        .unwrap_or(serde_json::Value::Null);
+    upload_window(&backend, &cfg)
+}
+
+/// A true lower bound of bytes actually sent: the counter minus the read-ahead, within [0, size].
+pub fn confirmed_bytes(bytes: i64, size: i64, ahead: i64) -> i64 {
+    (bytes - ahead).clamp(0, size.max(0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,5 +555,41 @@ mod tests {
     fn backend_of_local_without_daemon() {
         // A None remote never touches the daemon.
         assert_eq!(backend_of(1, None), "local");
+    }
+
+    #[test]
+    fn size_suffix_follows_rclone() {
+        assert_eq!(parse_size_suffix("30Mi"), Some(31457280));
+        assert_eq!(parse_size_suffix("64M"), Some(67108864));
+        assert_eq!(
+            parse_size_suffix("1024"),
+            Some(1048576),
+            "bare number is KiB"
+        );
+        assert_eq!(parse_size_suffix("100Mi"), Some(104857600));
+        assert_eq!(parse_size_suffix("1.5G"), Some(1610612736));
+        assert_eq!(parse_size_suffix("512B"), Some(512));
+        assert_eq!(parse_size_suffix("10KiB"), Some(10240));
+        assert_eq!(parse_size_suffix("off"), None);
+    }
+
+    #[test]
+    fn internxt_window_and_confirmed_bytes() {
+        let w = upload_window("internxt", &serde_json::json!({})).unwrap();
+        assert_eq!(w.ahead(), 125829120);
+        assert!(w.applies(4_000_000_000) && !w.applies(50 * 1024 * 1024));
+        assert!(upload_window("drive", &serde_json::json!({})).is_none());
+        let custom = upload_window(
+            "internxt",
+            &serde_json::json!({"chunk_size": "64M", "upload_concurrency": "2"}),
+        )
+        .unwrap();
+        assert_eq!(custom.ahead(), 2 * 67108864);
+        assert_eq!(confirmed_bytes(125829120, 4_000_000_000, w.ahead()), 0);
+        assert_eq!(
+            confirmed_bytes(200_000_000, 4_000_000_000, w.ahead()),
+            74170880
+        );
+        assert_eq!(confirmed_bytes(10, 5, 0), 5);
     }
 }

@@ -15,6 +15,7 @@ mod lockscreen;
 mod mounts;
 mod peers;
 mod prefs;
+mod quit;
 mod spinner;
 mod syncs;
 mod tray;
@@ -77,6 +78,16 @@ pub struct Ui {
     /// Number of backups currently running, so the Backups list is only rebuilt when idle (rebuilding
     /// a running backup's row would re-enable its Run button and allow a duplicate restic run).
     pub active_backups: Cell<usize>,
+    /// Set once a real quit has begun: no daemon may be started after this point.
+    pub shutting_down: Cell<bool>,
+    /// The "Still uploading" dialog is showing (so a second Quit does not stack another).
+    pub quit_dialog_open: Cell<bool>,
+    /// The user chose Finish in Background with background mode off: quit when uploads drain.
+    pub quit_waiting: Cell<bool>,
+    /// A pending-uploads watcher is running (at most one).
+    pub watching: Cell<bool>,
+    /// The logout inhibit held while uploads are pending.
+    pub inhibit_cookie: Cell<Option<u32>>,
 }
 
 impl Ui {
@@ -108,6 +119,9 @@ impl Ui {
 
     /// The shared operations daemon, starting it on first use.
     pub fn ensure_rcd(&self) -> anyhow::Result<Rc<esp_core::Rcd>> {
+        if self.shutting_down.get() {
+            anyhow::bail!("Oortery is closing");
+        }
         if let Some(rcd) = self.rcd.borrow().as_ref() {
             return Ok(rcd.clone());
         }
@@ -125,6 +139,34 @@ impl Ui {
         let d = Rc::new(esp_core::Syncthingd::start()?);
         *self.syncthingd.borrow_mut() = Some(d.clone());
         Ok(d)
+    }
+
+    /// After a job failed to start: forget the cached daemon ONLY if it really stopped answering, so
+    /// a job error (a refused Mirror, a bad path) never takes every mount and upload down with it.
+    /// The check runs off the UI thread.
+    pub fn forget_rcd_if_dead(self: &Rc<Self>, rcd: &Rc<esp_core::Rcd>) {
+        let port = rcd.port();
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let alive = esp_core::engine::is_alive(port);
+            let _ = tx.send_blocking(alive);
+        });
+        let (ui, rcd) = (self.clone(), rcd.clone());
+        glib::spawn_future_local(async move {
+            if let Ok(false) = rx.recv().await {
+                let same = ui
+                    .rcd
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|cur| Rc::ptr_eq(cur, &rcd));
+                if same {
+                    esp_core::diag::error(
+                        "The engine stopped answering; it will restart on next use",
+                    );
+                    *ui.rcd.borrow_mut() = None;
+                }
+            }
+        });
     }
 
     /// Reflect the running-job count in the Overview stat.
@@ -780,24 +822,8 @@ fn build_ui(app: &adw::Application) {
     breakpoint.add_setter(&split, "collapsed", Some(&true.to_value()));
     breakpoint.add_setter(&sidebar_toggle, "visible", Some(&true.to_value()));
     window.add_breakpoint(breakpoint);
-    // Remember the geometry on close. default_width/height track the unmaximized size, so a
-    // maximized-then-restored session still reopens at a sensible size.
-    window.connect_close_request(|w| {
-        esp_core::save_window_state(&esp_core::WindowState {
-            width: w.default_width(),
-            height: w.default_height(),
-            maximized: w.is_maximized(),
-        });
-        if esp_core::pref_bool(esp_core::KEEP_BACKGROUND) {
-            // Keep running so mounts stay live; hide instead of quitting. Reopen by launching
-            // Oortery again (re-shows this window) or from the tray; Quit in the menu fully exits.
-            w.set_visible(false);
-            return glib::Propagation::Stop;
-        }
-        // A real quit: mounts end with the app, so take their sidebar bookmarks with us.
-        esp_core::desktop::prune_places();
-        glib::Propagation::Proceed
-    });
+    // The close handler is connected once `Ui` exists (below), because it may need to ask about
+    // unfinished uploads before quitting.
 
     let ui = Rc::new(Ui {
         window: window.clone(),
@@ -833,7 +859,38 @@ fn build_ui(app: &adw::Application) {
         live_rx: RefCell::new(None),
         running_jobs: RefCell::new(std::collections::HashSet::new()),
         active_backups: Cell::new(0),
+        shutting_down: Cell::new(false),
+        quit_dialog_open: Cell::new(false),
+        quit_waiting: Cell::new(false),
+        watching: Cell::new(false),
+        inhibit_cookie: Cell::new(None),
     });
+    // The close button. Geometry is remembered first. In background mode, or while finishing uploads
+    // before closing, it only hides; otherwise it asks to quit like the menu does (which checks for
+    // unfinished uploads first). The real exit always goes through quit::finish.
+    {
+        let ui_w = Rc::downgrade(&ui);
+        window.connect_close_request(move |w| {
+            esp_core::save_window_state(&esp_core::WindowState {
+                width: w.default_width(),
+                height: w.default_height(),
+                maximized: w.is_maximized(),
+            });
+            let Some(ui) = ui_w.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if esp_core::pref_bool(esp_core::KEEP_BACKGROUND) || ui.quit_waiting.get() {
+                w.set_visible(false);
+            } else {
+                quit::request(&ui);
+            }
+            glib::Propagation::Stop
+        });
+    }
+    if let Some(secs) = aid("ESP_QUIT_AFTER").and_then(|v| v.parse::<u32>().ok()) {
+        let ui_q = ui.clone();
+        glib::timeout_add_seconds_local_once(secs, move || quit::request(&ui_q));
+    }
     // Reveal the app: show the real content and start reading data / scheduled work. Deferred
     // behind the lock screen when an app-lock password is set, so nothing runs while locked.
     let reveal: Rc<dyn Fn()> = {
@@ -889,15 +946,12 @@ fn build_ui(app: &adw::Application) {
         });
     }
     {
-        // A real quit (even in background mode): clear sidebar bookmarks, then exit. The daemon is
-        // killed on exit, which tears down mounts.
-        let (win, pop) = (window.clone(), menu_pop.clone());
+        // A real quit (even in background mode). quit::request checks for unfinished uploads first,
+        // then stops the engine gracefully so mounts unmount and bookmarks are cleared.
+        let (ui_q, pop) = (ui.clone(), menu_pop.clone());
         quit_item.connect_clicked(move |_| {
             pop.popdown();
-            esp_core::desktop::prune_places();
-            if let Some(app) = win.application() {
-                app.quit();
-            }
+            quit::request(&ui_q);
         });
     }
 

@@ -5,6 +5,20 @@
 
 ---
 
+2026-12-16 Mounts: quitting no longer throws away files still uploading from a mounted folder. Quit,
+the tray's Quit and the close button first check what each mount still has to upload (and what is still
+being copied in); if anything is pending, the user chooses Finish in Background (Oortery hides and closes
+itself once everything is up) or Quit Now, told that unfinished uploads otherwise start over. A check
+that fails is reported, never read as "nothing pending". The engine now stops gracefully so mounts
+unmount, and a mount held open by a file manager is detached, ending the stale mounts found at every
+start. A sync that fails to start no longer stops the engine and its mounts. Activity shows mount
+uploads as uploads, a "more waiting" row per mount, and on Internxt the bytes actually sent instead of a
+counter that runs 120 MB ahead. Uploads resumed at launch are announced. Logout is held while uploads
+are pending. Files: crates/esp-core/src/engine.rs, crates/esp-core/src/pending.rs (new),
+crates/esp-core/src/tuning.rs, crates/esp-core/src/lib.rs, crates/esp-core/tests/mount_quit.rs (new),
+crates/esp/src/quit.rs (new), crates/esp/src/main.rs, crates/esp/src/activity.rs,
+crates/esp/src/mounts.rs, crates/esp/src/syncs.rs, crates/esp/src/tray.rs.
+
 2026-12-16 Proton: Oortery no longer stores Proton's retired macOS client version as the Proton
 app_version (Proton began refusing it with Code=5003, breaking every Proton remote); rclone now sends
 its own compliant version. On launch, any Proton remote holding that exact old value is repaired before
