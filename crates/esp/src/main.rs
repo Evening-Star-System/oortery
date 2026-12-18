@@ -13,6 +13,7 @@ mod diagnostics;
 mod folder_browser;
 mod lockscreen;
 mod mounts;
+mod notify;
 mod peers;
 mod prefs;
 mod quit;
@@ -1019,6 +1020,39 @@ fn build_ui(app: &adw::Application) {
         && esp_core::pref_bool(esp_core::KEEP_BACKGROUND);
     if !start_hidden {
         window.present();
+    }
+
+    // Headless aid: log once a second how steadily the frame clock ticked (frames and the longest gap
+    // between two frames), so a test can show the main loop never stalls while work runs behind it.
+    if aid("ESP_FRAME_TRACE").is_some() {
+        let (start, last, frames, worst) = (
+            Cell::new(0i64),
+            Cell::new(0i64),
+            Cell::new(0u32),
+            Cell::new(0i64),
+        );
+        window.add_tick_callback(move |_, clock| {
+            let now = clock.frame_time();
+            if start.get() == 0 {
+                start.set(now);
+                last.set(now);
+            }
+            worst.set(worst.get().max(now - last.get()));
+            last.set(now);
+            frames.set(frames.get() + 1);
+            if now - start.get() >= 1_000_000 {
+                esp_core::diag::info(format!(
+                    "frames: {} in {} ms, longest gap {} ms",
+                    frames.get(),
+                    (now - start.get()) / 1000,
+                    worst.get() / 1000
+                ));
+                start.set(now);
+                frames.set(0);
+                worst.set(0);
+            }
+            glib::ControlFlow::Continue
+        });
     }
 
     // A tray icon so the app is reachable while it runs in the background (degrades to nothing

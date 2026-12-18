@@ -4,7 +4,7 @@
 
 use crate::{folder_browser, syncs, Ui};
 use adw::prelude::*;
-use esp_core::BackupJob;
+use esp_core::{BackupJob, BackupReport};
 use gtk::glib;
 use std::rc::Rc;
 
@@ -12,7 +12,88 @@ use std::rc::Rc;
 enum Msg {
     Progress(f64),
     Verifying,
-    Done(Result<String, String>),
+    Done(Result<BackupReport, String>),
+}
+
+/// Run init + backup + verify for `job` on the calling (worker) thread. The error keeps its whole
+/// chain ("verifying the backup after it was written: repository integrity check failed: ...").
+fn backup_worker<F: FnMut(esp_core::BackupPhase)>(
+    job: &BackupJob,
+    on: F,
+) -> Result<BackupReport, String> {
+    esp_core::init_repo(job)
+        .and_then(|()| esp_core::run_backup(job, on))
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// Record and report how a backup ended. `res` is `None` when the worker ended without an answer
+/// (it crashed): that is a failed run too, never a silent one. Every outcome gives back the run's
+/// slot in `active_backups`. A partial backup (some files could not be read) counts as a run and
+/// as protection, but is shown as a warning with the unreadable files, never as a clean success;
+/// Diagnostics gets every one of them.
+fn finish_backup(ui: &Rc<Ui>, job_id: &str, name: &str, res: Option<Result<BackupReport, String>>) {
+    ui.active_backups
+        .set(ui.active_backups.get().saturating_sub(1));
+    match res {
+        Some(Ok(report)) => {
+            // Real success (passed integrity) so the Overview reflects it.
+            let _ = esp_core::runlog::record_success("backup", job_id);
+            match report.warning() {
+                None => {
+                    esp_core::runlog::record_outcome("backup", job_id, true);
+                    ui.toast(&format!("{name} backed up"));
+                }
+                Some(headline) => {
+                    esp_core::runlog::record_warning("backup", job_id);
+                    log_unreadable(name, &report);
+                    crate::notify::warning(
+                        ui,
+                        job_id,
+                        &format!("\u{201c}{name}\u{201d}: {headline}"),
+                        &report.ui_list().join("\n"),
+                    );
+                }
+            }
+        }
+        Some(Err(e)) => {
+            esp_core::runlog::record_outcome("backup", job_id, false);
+            crate::notify::failure(
+                ui,
+                job_id,
+                &format!("Backup \u{201c}{name}\u{201d} failed"),
+                &e,
+            );
+        }
+        None => {
+            esp_core::runlog::record_outcome("backup", job_id, false);
+            crate::notify::failure(
+                ui,
+                job_id,
+                &format!("Backup \u{201c}{name}\u{201d} did not finish"),
+                "The backup stopped unexpectedly before it could report. Nothing was marked as backed up.",
+            );
+        }
+    }
+    refresh_if_idle(ui);
+}
+
+/// Every file a partial backup could not read, into Diagnostics. Packed several to an entry (each
+/// entry is capped in length), so a long list stays whole without one entry per file.
+fn log_unreadable(name: &str, report: &BackupReport) {
+    let mut chunk = String::new();
+    for line in report.diag_lines() {
+        if !chunk.is_empty() && chunk.len() + line.len() > 900 {
+            esp_core::diag::error(format!("backup '{name}': {chunk}"));
+            chunk.clear();
+        }
+        if !chunk.is_empty() {
+            chunk.push_str("; ");
+        }
+        chunk.push_str(&line);
+    }
+    if !chunk.is_empty() {
+        esp_core::diag::error(format!("backup '{name}': {chunk}"));
+    }
 }
 
 /// Build the Backups page. Returns the page, the job list, and the "New backup" button.
@@ -232,15 +313,13 @@ fn run_backup(
     let job_t = job.clone();
     std::thread::spawn(move || {
         let txp = tx.clone();
-        let res = esp_core::init_repo(&job_t).and_then(|()| {
-            esp_core::run_backup(&job_t, |phase| {
-                let _ = txp.send_blocking(match phase {
-                    esp_core::BackupPhase::Backing(p) => Msg::Progress(p),
-                    esp_core::BackupPhase::Verifying => Msg::Verifying,
-                });
-            })
+        let res = backup_worker(&job_t, |phase| {
+            let _ = txp.send_blocking(match phase {
+                esp_core::BackupPhase::Backing(p) => Msg::Progress(p),
+                esp_core::BackupPhase::Verifying => Msg::Verifying,
+            });
         });
-        let _ = tx.send_blocking(Msg::Done(res.map_err(|e| e.to_string())));
+        let _ = tx.send_blocking(Msg::Done(res));
     });
 
     let (ui_p, row_p, bar_p, run_p) = (ui.clone(), row.clone(), bar.clone(), run.clone());
@@ -248,6 +327,7 @@ fn run_backup(
     let name = job.name.clone();
     let job_id = job.id.clone();
     glib::spawn_future_local(async move {
+        let mut outcome = None;
         while let Ok(msg) = rx.recv().await {
             match msg {
                 Msg::Progress(p) => bar_p.set_fraction(p),
@@ -258,25 +338,16 @@ fn run_backup(
                     row_p.set_subtitle("Verifying integrity...");
                 }
                 Msg::Done(res) => {
-                    run_p.set_sensitive(true);
-                    bar_p.set_visible(false);
-                    row_p.set_subtitle(&base);
-                    ui_p.active_backups
-                        .set(ui_p.active_backups.get().saturating_sub(1));
-                    esp_core::runlog::record_outcome("backup", &job_id, res.is_ok());
-                    match res {
-                        Ok(_) => {
-                            // Record real success (passed integrity) so the Overview reflects it.
-                            let _ = esp_core::runlog::record_success("backup", &job_id);
-                            ui_p.toast(&format!("{name} backed up"));
-                        }
-                        Err(e) => ui_p.toast(&format!("{name} backup failed: {e}")),
-                    }
-                    refresh_if_idle(&ui_p);
+                    outcome = Some(res);
                     break;
                 }
             }
         }
+        // Reached with no Done too, when the worker ended without answering.
+        run_p.set_sensitive(true);
+        bar_p.set_visible(false);
+        row_p.set_subtitle(&base);
+        finish_backup(&ui_p, &job_id, &name, outcome);
     });
 }
 
@@ -305,36 +376,22 @@ fn verify_backup(ui: &Rc<Ui>, job: &BackupJob) {
     });
 }
 
-/// Run a backup from the scheduler, with no row to drive. Reports the outcome by toast.
+/// Run a backup from the scheduler, with no row to drive. A failure or a partial backup reaches
+/// the user even with the window hidden (`notify`); every outcome, including a worker that ended
+/// without answering, is recorded and gives back its `active_backups` slot.
 pub(crate) fn run_detached(ui: &Rc<Ui>, job: &BackupJob) {
     ui.toast(&format!("Scheduled backup '{}' started", job.name));
     ui.active_backups.set(ui.active_backups.get() + 1);
-    let (tx, rx) = async_channel::unbounded::<Msg>();
+    let (tx, rx) = async_channel::bounded::<Result<BackupReport, String>>(1);
     let job_t = job.clone();
     std::thread::spawn(move || {
-        let res = esp_core::init_repo(&job_t)
-            .and_then(|()| esp_core::run_backup(&job_t, |_| {}))
-            .map_err(|e| e.to_string());
-        let _ = tx.send_blocking(Msg::Done(res));
+        let _ = tx.send_blocking(backup_worker(&job_t, |_| {}));
     });
     let (ui_p, name, job_id) = (ui.clone(), job.name.clone(), job.id.clone());
     glib::spawn_future_local(async move {
-        while let Ok(msg) = rx.recv().await {
-            if let Msg::Done(res) = msg {
-                ui_p.active_backups
-                    .set(ui_p.active_backups.get().saturating_sub(1));
-                esp_core::runlog::record_outcome("backup", &job_id, res.is_ok());
-                match res {
-                    Ok(_) => {
-                        let _ = esp_core::runlog::record_success("backup", &job_id);
-                        ui_p.toast(&format!("Scheduled '{name}' backed up"));
-                    }
-                    Err(e) => ui_p.toast(&format!("Scheduled '{name}' backup failed: {e}")),
-                }
-                refresh_if_idle(&ui_p);
-                break;
-            }
-        }
+        // `Err` here means the worker ended without an answer: finish_backup reports it.
+        let outcome = rx.recv().await.ok();
+        finish_backup(&ui_p, &job_id, &name, outcome);
     });
 }
 

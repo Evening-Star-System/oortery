@@ -131,17 +131,23 @@ pub(crate) fn find_run_button(root: &gtk::Widget) -> Option<gtk::Button> {
 pub(crate) fn status_badge(o: esp_core::runlog::Outcome, verify: bool) -> gtk::Label {
     // `ago` takes elapsed seconds, not a timestamp.
     let age = esp_core::ago(esp_core::now_unix() - o.ts);
-    let text = match (verify, o.ok) {
-        (true, true) => format!("Verified {age}"),
-        (true, false) => format!("Verify failed {age}"),
-        (false, true) => format!("Ran ok {age}"),
-        (false, false) => format!("Last run failed {age}"),
+    let text = match (verify, o.ok, o.warning) {
+        (true, true, _) => format!("Verified {age}"),
+        (true, false, _) => format!("Verify failed {age}"),
+        (false, true, true) => format!("Ran with warnings {age}"),
+        (false, true, false) => format!("Ran ok {age}"),
+        (false, false, _) => format!("Last run failed {age}"),
     };
     let lbl = gtk::Label::new(Some(&text));
     lbl.add_css_class("badge");
     lbl.set_valign(gtk::Align::Center);
     if !o.ok {
         lbl.add_css_class("danger");
+    } else if o.warning {
+        lbl.add_css_class("warning");
+        lbl.set_tooltip_text(Some(
+            "The last run finished, but some files could not be read. Diagnostics lists them.",
+        ));
     }
     lbl
 }
@@ -700,8 +706,19 @@ pub(crate) fn run_detached(ui: &Rc<Ui>, job: &Job) {
     }
     let rcd = match ui.ensure_rcd() {
         Ok(r) => r,
+        Err(_) if ui.shutting_down.get() => {
+            // Quitting: no new run starts, and that is not a failure to report.
+            ui.running_jobs.borrow_mut().remove(&job.id);
+            return;
+        }
         Err(e) => {
-            ui.toast(&format!("Scheduled sync could not start the engine: {e}"));
+            esp_core::runlog::record_outcome("sync", &job.id, false);
+            crate::notify::failure(
+                ui,
+                &job.id,
+                &format!("Sync \u{201c}{}\u{201d} did not run", job.name),
+                &format!("The engine could not start: {e}"),
+            );
             ui.running_jobs.borrow_mut().remove(&job.id);
             return;
         }
@@ -733,6 +750,16 @@ pub(crate) fn run_detached(ui: &Rc<Ui>, job: &Job) {
             if let Some(p) = &plan {
                 esp_core::smart::discard(p);
             }
+            // Quitting stops the engine on purpose; that is not a failure to report.
+            if !ui_r.shutting_down.get() {
+                esp_core::runlog::record_outcome("sync", &job_r.id, false);
+                crate::notify::failure(
+                    &ui_r,
+                    &job_r.id,
+                    &format!("Sync \u{201c}{}\u{201d} did not run", job_r.name),
+                    "The engine stopped before the sync could start. It will try again next time.",
+                );
+            }
             clear();
             return;
         };
@@ -743,10 +770,13 @@ pub(crate) fn run_detached(ui: &Rc<Ui>, job: &Job) {
                     esp_core::smart::discard(p);
                 }
                 ui_r.forget_rcd_if_dead(&rcd);
-                ui_r.toast(&format!(
-                    "Scheduled sync '{}' could not start: {e}",
-                    job_r.name
-                ));
+                esp_core::runlog::record_outcome("sync", &job_r.id, false);
+                crate::notify::failure(
+                    &ui_r,
+                    &job_r.id,
+                    &format!("Sync \u{201c}{}\u{201d} did not run", job_r.name),
+                    &format!("It could not start: {e}"),
+                );
                 clear();
                 return;
             }
@@ -762,17 +792,64 @@ pub(crate) fn run_detached(ui: &Rc<Ui>, job: &Job) {
     });
 }
 
+/// How many unanswered status polls in a row mean the engine is gone, without a liveness answer.
+const LOST_AFTER_ERRORS: u32 = 3;
+
+/// Watch a detached (scheduled or live) sync until it ends. Every way out records the outcome,
+/// gives back its slot in `active_syncs` (so the Overview and the tray stop saying it runs), logs,
+/// and tells the user when it did not succeed, also when the window is hidden.
+///
+/// A status poll that fails once is not a lost engine: a busy daemon can miss one. The run counts
+/// as lost after `LOST_AFTER_ERRORS` failed polls in a row, or sooner when a liveness check says
+/// the engine no longer answers. That check can block for seconds, so it runs on a worker thread and
+/// its answer comes back over a channel; the main loop never waits on it.
 fn poll_detached(ui: &Rc<Ui>, job: &Job, group: String, jobid: i64, plan: Option<Plan>) {
     let (ui_p, name, job_id) = (ui.clone(), job.name.clone(), job.id.clone());
     let mut plan = plan;
+    let mut errors = 0u32;
+    let (alive_tx, alive_rx) = async_channel::bounded::<bool>(1);
+    let checking = Cell::new(false);
     glib::timeout_add_local(Duration::from_millis(400), move || {
-        let Some(rcd) = ui_p.rcd.borrow().as_ref().cloned() else {
-            ui_p.running_jobs.borrow_mut().remove(&job_id);
+        // Every way this run ends without a status from rclone (engine gone or not answering).
+        let lost = |plan: &mut Option<Plan>, why: &str| {
             if let Some(p) = plan.take() {
                 esp_core::smart::discard(&p);
             }
+            ui_p.running_jobs.borrow_mut().remove(&job_id);
+            let left = ui_p.active_syncs.get().saturating_sub(1);
+            ui_p.active_syncs.set(left);
+            ui_p.refresh_active_count();
+            esp_core::runlog::record_outcome("sync", &job_id, false);
+            if ui_p.shutting_down.get() {
+                // Quitting stops the engine on purpose: log it, no alert.
+                esp_core::diag::info(format!("sync '{name}' stopped by quit: {why}"));
+            } else {
+                crate::notify::failure(
+                    &ui_p,
+                    &job_id,
+                    &format!("Sync \u{201c}{name}\u{201d} did not finish"),
+                    &format!("{why}. It will run again next time."),
+                );
+            }
+            refresh_if_idle(&ui_p);
+        };
+
+        let Some(rcd) = ui_p.rcd.borrow().as_ref().cloned() else {
+            lost(&mut plan, "The engine stopped while it was running");
             return glib::ControlFlow::Break;
         };
+        // A liveness answer from an earlier tick: a dead engine ends the run now.
+        if let Ok(alive) = alive_rx.try_recv() {
+            checking.set(false);
+            if !alive {
+                lost(
+                    &mut plan,
+                    "The engine stopped answering while it was running",
+                );
+                ui_p.forget_rcd_if_dead(&rcd);
+                return glib::ControlFlow::Break;
+            }
+        }
         match rcd.job_status(jobid) {
             Ok(st) if st.finished => {
                 if let Some(p) = plan.take() {
@@ -790,18 +867,38 @@ fn poll_detached(ui: &Rc<Ui>, job: &Job, group: String, jobid: i64, plan: Option
                     let _ = esp_core::record_protected(moved);
                     ui_p.toast(&format!("Scheduled '{name}' finished"));
                 } else {
-                    ui_p.toast(&format!("Scheduled '{name}' failed: {}", st.error));
+                    crate::notify::failure(
+                        &ui_p,
+                        &job_id,
+                        &format!("Sync \u{201c}{name}\u{201d} failed"),
+                        &st.error,
+                    );
                 }
                 refresh_if_idle(&ui_p);
                 glib::ControlFlow::Break
             }
-            Ok(_) => glib::ControlFlow::Continue,
-            Err(_) => {
-                ui_p.running_jobs.borrow_mut().remove(&job_id);
-                if let Some(p) = plan.take() {
-                    esp_core::smart::discard(&p);
+            Ok(_) => {
+                errors = 0;
+                glib::ControlFlow::Continue
+            }
+            Err(e) => {
+                errors += 1;
+                if errors >= LOST_AFTER_ERRORS {
+                    lost(
+                        &mut plan,
+                        &format!("Lost contact with the engine while it was running ({e})"),
+                    );
+                    ui_p.forget_rcd_if_dead(&rcd);
+                    return glib::ControlFlow::Break;
                 }
-                glib::ControlFlow::Break
+                if !checking.get() {
+                    checking.set(true);
+                    let (tx, port) = (alive_tx.clone(), rcd.port());
+                    std::thread::spawn(move || {
+                        let _ = tx.send_blocking(esp_core::engine::is_alive(port));
+                    });
+                }
+                glib::ControlFlow::Continue
             }
         }
     });
