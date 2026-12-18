@@ -63,10 +63,14 @@ pub fn last_success(kind: &str, id: &str) -> Option<i64> {
 // kept in its own file so the health read is never affected.
 
 /// The last run (or verify) outcome for a job: whether it succeeded, and when (Unix seconds).
+/// `warning` marks a run that succeeded with something the user should see (a backup that could not
+/// read some files): it counts as a run, but is not shown as a clean green success.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Outcome {
     pub ts: i64,
     pub ok: bool,
+    #[serde(default)]
+    pub warning: bool,
 }
 
 fn outcomes_path() -> Result<PathBuf> {
@@ -84,8 +88,24 @@ fn load_outcomes() -> BTreeMap<String, Outcome> {
 /// Record the last outcome for `kind`/`id` as of now. `kind` is "sync", "backup", or "verify".
 /// Best-effort: a write failure is swallowed, never failing the run it describes.
 pub fn record_outcome(kind: &str, id: &str, ok: bool) {
+    store_outcome(kind, id, ok, false);
+}
+
+/// Record a run that succeeded with a warning (it counts as a run, shown as a warning, not green).
+pub fn record_warning(kind: &str, id: &str) {
+    store_outcome(kind, id, true, true);
+}
+
+fn store_outcome(kind: &str, id: &str, ok: bool, warning: bool) {
     let mut map = load_outcomes();
-    map.insert(key(kind, id), Outcome { ts: now_unix(), ok });
+    map.insert(
+        key(kind, id),
+        Outcome {
+            ts: now_unix(),
+            ok,
+            warning,
+        },
+    );
     if let Ok(path) = outcomes_path() {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -150,6 +170,15 @@ mod tests {
         // A later outcome overwrites the earlier one.
         record_outcome("sync", "a", false);
         assert!(!last_outcome("sync", "a").unwrap().ok);
+        // A warning run counts as ok but is flagged; a plain outcome clears the flag.
+        record_warning("backup", "b");
+        let w = last_outcome("backup", "b").unwrap();
+        assert!(w.ok && w.warning);
+        record_outcome("backup", "b", true);
+        assert!(!last_outcome("backup", "b").unwrap().warning);
+        // An outcomes file written before the flag existed still loads.
+        let old: Outcome = serde_json::from_str(r#"{"ts":5,"ok":true}"#).unwrap();
+        assert!(old.ok && !old.warning);
         // The outcome store does not touch the success store.
         assert!(last_success("sync", "a").is_none());
 

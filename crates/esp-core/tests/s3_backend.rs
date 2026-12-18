@@ -144,7 +144,7 @@ fn s3_sync_and_backup_roundtrip() {
         init_repo(&bjob).expect("init restic repo on S3");
         // run_backup only returns Ok after `restic check` passes against the S3 repo.
         let snap = run_backup(&bjob, |_| {}).expect("backup + verify on S3");
-        assert!(!snap.is_empty(), "no snapshot id from S3 backup");
+        assert!(!snap.snapshot.is_empty(), "no snapshot id from S3 backup");
         assert_eq!(list_snapshots(&bjob).expect("snapshots").len(), 1);
     }
 
