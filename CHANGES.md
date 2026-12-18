@@ -5,6 +5,29 @@
 
 ---
 
+2026-12-18 Never lose a file: Unmount, Remove and Quit now ask rclone what is still uploading before
+they act. Unmount names what is waiting and offers to wait, to disconnect anyway (the files stay saved
+and start over next time), or to cancel. Remove never deletes a connection while uploads wait for it: it
+can finish them without opening the folder, and a remote that cannot be opened at all can be removed
+while anything unsent stays where rclone keeps it. A folder still held open is not removed. Uploads left
+unsent by an earlier session are found and finished after start, one remote at a time. The upload cache
+moves to Oortery's own folder (~/.local/share/oortery/rclone-cache) at a clean quit once nothing is
+waiting anywhere; until then Diagnostics says what holds it. rclone's own log is kept, rotated by rclone,
+and included in Diagnostics with secrets removed. A cloud folder is never mounted without its upload
+cache when its settings cannot be read. Backups read restic's own exit codes: a backup that could not
+read some files keeps its snapshot and says which files, instead of failing. Password and recovery files
+are private from the moment they are written, and a recovery sheet never overwrites another. Scheduled
+syncs and backups that fail while the window is hidden raise a desktop notification, and a sync whose
+engine stopped is no longer shown as running. Files: crates/esp-core/src/cachedir.rs (new),
+crates/esp-core/src/ledger.rs (new), crates/esp-core/src/rclonelog.rs (new),
+crates/esp-core/src/session.rs (new), crates/esp-core/src/engine.rs, crates/esp-core/src/pending.rs,
+crates/esp-core/src/tuning.rs, crates/esp-core/src/diag.rs, crates/esp-core/src/backups.rs,
+crates/esp-core/src/runlog.rs, crates/esp-core/src/lib.rs, crates/esp-core/tests/serve_check.rs (new),
+crates/esp-core/tests/mount_quit.rs, crates/esp-core/tests/s3_backend.rs, crates/esp/src/notify.rs (new),
+crates/esp/src/mounts.rs, crates/esp/src/quit.rs, crates/esp/src/main.rs, crates/esp/src/activity.rs,
+crates/esp/src/add_remote.rs, crates/esp/src/diagnostics.rs, crates/esp/src/syncs.rs,
+crates/esp/src/backups.rs.
+
 2026-12-17 Status at a glance: the tray menu now opens with two status lines (for example "Uploading
 11 files to Internxt, 5%" and "1.2 GB of 23.5 GB sent", or "All caught up"), also shown as its tooltip,
 above Open and Quit. Activity shows the same lines above the list, an overall bar for files saved into
