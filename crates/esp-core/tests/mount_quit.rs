@@ -122,10 +122,16 @@ fn uploads_are_seen_drained_and_the_daemon_stops_clean() {
         if let Some(t) = act.transfers.into_iter().find(|t| t.is_mount_upload()) {
             break t;
         }
-        assert!(Instant::now() < deadline, "upload never showed in core/stats");
+        assert!(
+            Instant::now() < deadline,
+            "upload never showed in core/stats"
+        );
         std::thread::sleep(Duration::from_millis(200));
     };
-    eprintln!("captured srcFs={:?} dstFs={:?} mountFs={:?}", t.src_fs, t.dst_fs, s.fs);
+    eprintln!(
+        "captured srcFs={:?} dstFs={:?} mountFs={:?}",
+        t.src_fs, t.dst_fs, s.fs
+    );
     assert_eq!(t.name, "movie.bin");
     let checks = check_mounts(port).unwrap();
     let m = esp_core::glance::match_mount(&t, &checks).expect("matched to its folder");

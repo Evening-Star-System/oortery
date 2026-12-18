@@ -11,6 +11,7 @@ use std::process::Command;
 
 pub mod autostart;
 pub mod backups;
+pub mod cachedir;
 pub mod connect;
 pub mod dashboard;
 pub mod desktop;
@@ -19,6 +20,7 @@ pub mod engine;
 pub mod glance;
 pub mod heal;
 pub mod jobs;
+pub mod ledger;
 pub mod lock;
 pub mod manifest;
 pub mod mountkeep;

@@ -159,25 +159,35 @@ fn list_mounts_timeout(port: u16) -> Result<Vec<(String, String)>> {
 
 fn check_one(port: u16, fs: &str, point: &str) -> MountCheck {
     let name = mount_name(point);
-    match rc_at_timeout(
-        port,
-        "vfs/queue",
-        serde_json::json!({ "fs": fs }),
-        CHECK_TIMEOUT,
-    ) {
-        Ok(v) => MountCheck::Known(MountState {
-            mount_point: point.to_string(),
-            fs: fs.to_string(),
-            name,
-            queued: parse_queue(&v),
-            writers: open_writers(Path::new(point)),
-        }),
-        Err(e) => MountCheck::Unknown {
-            mount_point: point.to_string(),
-            name,
-            why: e.to_string(),
-        },
+    let unknown = |why: String| MountCheck::Unknown {
+        mount_point: point.to_string(),
+        name: name.clone(),
+        why,
+    };
+    let (queued, stats) = match ask_vfs(port, fs) {
+        Ok(v) => v,
+        Err(e) => return unknown(e.to_string()),
+    };
+    // A mount with its cache on must report it; failed uploads with an empty queue are not "idle".
+    if stats.cache_mode > 0 {
+        match &stats.disk {
+            None => return unknown("rclone did not report its upload cache".into()),
+            Some(d) if queued.is_empty() && d.errored > 0 => {
+                return unknown(format!(
+                    "rclone reports {} files that failed to upload",
+                    d.errored
+                ))
+            }
+            _ => {}
+        }
     }
+    MountCheck::Known(MountState {
+        mount_point: point.to_string(),
+        fs: fs.to_string(),
+        name,
+        queued,
+        writers: open_writers(Path::new(point)),
+    })
 }
 
 /// How many files under `mount_point` some process has open for writing right now. Reads the
@@ -348,6 +358,306 @@ fn uploads(n: usize) -> String {
 /// Mount points, as the kernel and the daemon may each spell them, for matching a check to a row.
 pub fn same_point(a: &str, b: &str) -> bool {
     a == b || canonical_mountpoint(Path::new(a)) == canonical_mountpoint(Path::new(b))
+}
+
+/// What rclone's `vfs/stats` says about one VFS's disk cache.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VfsStats {
+    /// rclone's CacheMode as a number: 0 off, 1 minimal, 2 writes, 3 full.
+    pub cache_mode: i64,
+    /// The `diskCache` block, present only when the cache is on.
+    pub disk: Option<DiskCache>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiskCache {
+    pub path: Option<String>,
+    pub files: i64,
+    pub queued: i64,
+    pub in_progress: i64,
+    pub errored: i64,
+}
+
+/// Parse a `vfs/stats` reply. CacheMode may arrive as a number or a name.
+pub fn parse_stats(v: &serde_json::Value) -> VfsStats {
+    let mode = v.get("opt").and_then(|o| o.get("CacheMode"));
+    let cache_mode = match mode {
+        Some(serde_json::Value::Number(n)) => n.as_i64().unwrap_or(0),
+        Some(serde_json::Value::String(s)) => match s.as_str() {
+            "minimal" => 1,
+            "writes" => 2,
+            "full" => 3,
+            _ => 0,
+        },
+        _ => 0,
+    };
+    let disk = v.get("diskCache").map(|d| {
+        let n = |k: &str| d.get(k).and_then(|x| x.as_i64()).unwrap_or(0);
+        DiskCache {
+            path: d.get("path").and_then(|x| x.as_str()).map(str::to_string),
+            files: n("files"),
+            queued: n("uploadsQueued"),
+            in_progress: n("uploadsInProgress"),
+            errored: n("erroredFiles"),
+        }
+    });
+    VfsStats { cache_mode, disk }
+}
+
+/// One remote's upload state, as rclone reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pending {
+    Clear,
+    Waiting {
+        files: usize,
+        bytes: i64,
+        writers: usize,
+        uploading: usize,
+        errored: i64,
+    },
+    Unknown {
+        why: String,
+    },
+}
+
+impl Pending {
+    pub fn is_clear(&self) -> bool {
+        matches!(self, Pending::Clear)
+    }
+
+    /// The ledger observation this answer makes (`cache_path` as rclone reported it).
+    pub fn observation(&self, cache_path: Option<String>) -> crate::ledger::Observation {
+        use crate::ledger::Observation;
+        match self {
+            Pending::Clear => Observation::Drained { cache_path },
+            Pending::Waiting { files, bytes, .. } => Observation::Waiting {
+                files: *files,
+                bytes: *bytes,
+                cache_path,
+            },
+            Pending::Unknown { why } => Observation::Unknown { why: why.clone() },
+        }
+    }
+}
+
+/// Decide from rclone's own answers. `cache_expected`: this check REQUIRES a cache (a serve-check,
+/// whose whole point is reloading the cache); a live mount whose cache is off is judged by writers
+/// alone, because a cache-off VFS writes straight through and has no upload queue.
+pub fn judge(
+    queue: &[QueuedFile],
+    stats: &VfsStats,
+    writers: usize,
+    cache_expected: bool,
+) -> Pending {
+    if stats.cache_mode == 0 {
+        if cache_expected {
+            return Pending::Unknown {
+                why: "rclone opened this folder without its upload cache".into(),
+            };
+        }
+        return if writers == 0 {
+            Pending::Clear
+        } else {
+            Pending::Waiting {
+                files: 0,
+                bytes: 0,
+                writers,
+                uploading: 0,
+                errored: 0,
+            }
+        };
+    }
+    let Some(d) = &stats.disk else {
+        return Pending::Unknown {
+            why: "rclone did not report its upload cache".into(),
+        };
+    };
+    if queue.is_empty() && d.queued == 0 && d.in_progress == 0 && d.errored == 0 && writers == 0 {
+        return Pending::Clear;
+    }
+    Pending::Waiting {
+        files: queue.len().max((d.queued + d.in_progress).max(0) as usize),
+        bytes: queue.iter().map(|f| f.size.max(0)).sum(),
+        writers,
+        uploading: queue.iter().filter(|f| f.uploading).count(),
+        errored: d.errored,
+    }
+}
+
+/// Ask rclone about the VFS for `fs` that is already open (a mount or a serve): queue and stats.
+pub fn ask_vfs(port: u16, fs: &str) -> Result<(Vec<QueuedFile>, VfsStats)> {
+    let q = rc_at_timeout(
+        port,
+        "vfs/queue",
+        serde_json::json!({ "fs": fs }),
+        CHECK_TIMEOUT,
+    )?;
+    let st = rc_at_timeout(
+        port,
+        "vfs/stats",
+        serde_json::json!({ "fs": fs }),
+        CHECK_TIMEOUT,
+    )?;
+    Ok((parse_queue(&q), parse_stats(&st)))
+}
+
+/// The open VFSes, as rclone lists them (`vfs/list`).
+pub fn list_vfses(port: u16) -> Result<Vec<String>> {
+    let v = rc_at_timeout(port, "vfs/list", serde_json::json!({}), CHECK_TIMEOUT)?;
+    Ok(v.get("vfses")
+        .and_then(|a| a.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// The running servers (`serve/list`): (id, fs).
+pub fn list_serves(port: u16) -> Result<Vec<(String, String)>> {
+    let v = rc_at_timeout(port, "serve/list", serde_json::json!({}), CHECK_TIMEOUT)?;
+    Ok(v.get("list")
+        .and_then(|a| a.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| {
+                    Some((
+                        s.get("id")?.as_str()?.to_string(),
+                        s.get("params")?.get("fs")?.as_str()?.to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// rclone 1.76.0 fixed a serve/start failure that leaked a VFS hold (1.75.1 panics); serve-checks need
+/// it.
+pub const SERVE_CHECK_SINCE: (u32, u32, u32) = (1, 76, 0);
+
+/// The vfsOpt a VFS for `fs` gets: exactly what a mount of it would get, so a serve-check and a mount
+/// share one VFS (rclone reuses a VFS for the same fs and equal options). Returns the options and
+/// whether that tuning has a cache.
+pub fn vfs_opt_for(port: u16, fs: &str) -> Result<(serde_json::Value, bool)> {
+    let backend = crate::tuning::backend_of_checked(port, crate::engine::remote_of(fs))?;
+    let tuning = crate::tuning::mount_tuning_for(&backend);
+    Ok((tuning.as_rc_params().0, tuning.cache_mode.is_some()))
+}
+
+/// The result of a serve-check: rclone's answer, the server left running (when uploads are waiting
+/// and `keep_if_waiting`), and the cache path rclone reported.
+#[derive(Clone, Debug)]
+pub struct ServeCheck {
+    pub pending: Pending,
+    pub serve_id: Option<String>,
+    pub cache_path: Option<String>,
+}
+
+/// How long a serve/start may take: opening the remote can mean a login.
+const SERVE_START_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Check `fs` for uploads waiting in rclone's cache WITHOUT a mount: rclone's own `serve/start` opens
+/// a VFS for it (which reloads the cache and re-queues anything unsent, rclone's documented contract),
+/// on a private unix socket; then vfs/queue and vfs/stats answer. If something is waiting and
+/// `keep_if_waiting`, the server stays up so rclone finishes those uploads; otherwise it is stopped.
+/// When a VFS for `fs` is already open (a mount), that one is asked instead.
+pub fn serve_check(port: u16, fs: &str, keep_if_waiting: bool) -> ServeCheck {
+    let unknown = |why: String| ServeCheck {
+        pending: Pending::Unknown { why },
+        serve_id: None,
+        cache_path: None,
+    };
+    if !crate::rclonelog::installed_version().is_some_and(|v| v >= SERVE_CHECK_SINCE) {
+        return unknown(
+            "this rclone is too old to check without mounting (1.76.0 or newer)".into(),
+        );
+    }
+    let (mut vfs_opt, cache_on) = match vfs_opt_for(port, fs) {
+        Ok(v) => v,
+        Err(e) => return unknown(format!("{e:#}")),
+    };
+    if !cache_on {
+        // A no-cache remote: open it with a cache so anything left by an earlier cached mount reloads.
+        vfs_opt = serde_json::json!({ "CacheMode": "writes" });
+    }
+    // Already open (mounted, or a serve still finishing): ask that VFS. rclone's lookup (vfs/rc.go
+    // getVFS) says "no VFS found" when none is open, and "more than one VFS active" when two VFSes share
+    // the name: never open a third on the same cache then.
+    match ask_vfs(port, fs) {
+        Ok((queue, stats)) => {
+            let cache_path = stats.disk.as_ref().and_then(|d| d.path.clone());
+            return ServeCheck {
+                pending: judge(&queue, &stats, 0, cache_on),
+                serve_id: None,
+                cache_path,
+            };
+        }
+        Err(e) if !format!("{e:#}").contains("no VFS found") => {
+            return unknown(format!("{e:#}"));
+        }
+        Err(_) => {}
+    }
+    let dir = match crate::cachedir::run_dir() {
+        Ok(d) => d,
+        Err(e) => return unknown(format!("{e:#}")),
+    };
+    let Some(sock) = crate::cachedir::socket_path(&dir) else {
+        return unknown(format!(
+            "the folder {} has too long a path for a socket",
+            dir.display()
+        ));
+    };
+    let started = rc_at_timeout(
+        port,
+        "serve/start",
+        serde_json::json!({
+            "type": "http",
+            "fs": fs,
+            "addr": format!("unix://{}", sock.display()),
+            "vfsOpt": vfs_opt,
+        }),
+        SERVE_START_TIMEOUT,
+    );
+    let id = match started {
+        Ok(v) => match v.get("id").and_then(|x| x.as_str()) {
+            Some(id) => id.to_string(),
+            None => return unknown("rclone did not say which server it started".into()),
+        },
+        Err(e) => return unknown(format!("{e:#}")),
+    };
+    let (pending, cache_path) = match ask_vfs(port, fs) {
+        Ok((queue, stats)) => {
+            let path = stats.disk.as_ref().and_then(|d| d.path.clone());
+            (judge(&queue, &stats, 0, true), path)
+        }
+        Err(e) => (
+            Pending::Unknown {
+                why: format!("{e:#}"),
+            },
+            None,
+        ),
+    };
+    let keep = keep_if_waiting && matches!(pending, Pending::Waiting { .. });
+    if !keep {
+        let _ = stop_serve(port, &id);
+    }
+    ServeCheck {
+        pending,
+        serve_id: keep.then_some(id),
+        cache_path,
+    }
+}
+
+/// Stop a server started by `serve_check` (rclone's `serve/stop`).
+pub fn stop_serve(port: u16, id: &str) -> Result<()> {
+    rc_at_timeout(
+        port,
+        "serve/stop",
+        serde_json::json!({ "id": id }),
+        CHECK_TIMEOUT,
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

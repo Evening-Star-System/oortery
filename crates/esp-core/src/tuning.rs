@@ -270,37 +270,39 @@ pub fn tuning_for(backend: &str) -> Tuning {
 /// Resolve the effective backend id for a configured remote, by asking the running daemon.
 /// Follows one layer of `crypt` indirection (ESP's common "encrypted over Proton" pattern)
 /// so the wrapping remote inherits the base backend's limits. `None` remote (local) and any
-/// lookup failure resolve to "local".
+/// lookup failure resolve to "local". For job throttling only: anything that decides whether a VFS
+/// has a cache (mounts, upload checks) must use `backend_of_checked`, because "local" turns the cache
+/// off and a cache-off VFS reports an empty upload queue.
 pub fn backend_of(port: u16, remote: Option<&str>) -> String {
+    backend_of_checked(port, remote).unwrap_or_else(|_| "local".into())
+}
+
+/// Like `backend_of`, but a failed lookup or a remote with no type is an error, never "local".
+pub fn backend_of_checked(port: u16, remote: Option<&str>) -> anyhow::Result<String> {
     let mut name = match remote {
         Some(n) => n.to_string(),
-        None => return "local".into(),
+        None => return Ok("local".into()),
     };
     // Bound the walk so a misconfigured crypt-of-crypt cycle cannot spin forever.
     for _ in 0..4 {
-        let cfg = match rc_at(port, "config/get", serde_json::json!({ "name": name })) {
-            Ok(v) => v,
-            Err(_) => return "local".into(),
+        let cfg = rc_at(port, "config/get", serde_json::json!({ "name": name }))?;
+        let Some(backend) = cfg.get("type").and_then(|v| v.as_str()) else {
+            anyhow::bail!("rclone has no settings for the remote {name}");
         };
-        let backend = cfg
-            .get("type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("local")
-            .to_string();
         if backend != "crypt" {
-            return backend;
+            return Ok(backend.to_string());
         }
         // crypt wraps another remote: its `remote` field is "<base>:path" (or a local path).
         match cfg.get("remote").and_then(|v| v.as_str()) {
             Some(inner) => match inner.split_once(':') {
                 Some((base, _)) if !base.is_empty() => name = base.to_string(),
                 // No remote prefix => crypt over a local path.
-                _ => return "local".into(),
+                _ => return Ok("local".into()),
             },
-            None => return "crypt".into(),
+            None => return Ok("crypt".into()),
         }
     }
-    "crypt".into()
+    Ok("crypt".into())
 }
 
 /// Resolve a remote's backend id from `rclone config dump` (no daemon needed), following one

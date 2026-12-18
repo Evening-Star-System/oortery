@@ -1,0 +1,180 @@
+//! Checking for unsent uploads WITHOUT a mount, the rclone way (rc serve/start + vfs/queue + vfs/stats).
+//! A file that a killed daemon left waiting in rclone's cache must be reported by a serve-check on a
+//! fresh daemon, finished by rclone, and land intact; a remote that cannot be opened must read Unknown,
+//! never Clear. Needs rclone 1.76.0 or newer on PATH (run with the bundled binary first on PATH); skips
+//! otherwise. No FUSE needed.
+
+use esp_core::engine::{rc_at_timeout, Rcd};
+use esp_core::pending::{ask_vfs, list_serves, serve_check, stop_serve, Pending};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+fn new_enough() -> bool {
+    esp_core::rclonelog::installed_version().is_some_and(|v| v >= (1, 76, 0))
+}
+
+fn sha256(p: &Path) -> String {
+    let out = Command::new("sha256sum")
+        .arg(p)
+        .output()
+        .expect("sha256sum");
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Put one file into rclone's cache for `fs` with a one-hour write-back, so it stays waiting, using
+/// rclone's own webdav server on a unix socket and curl as the client.
+fn leave_waiting(port: u16, fs: &str, sock: &Path, src: &Path, name: &str) {
+    let started = rc_at_timeout(
+        port,
+        "serve/start",
+        serde_json::json!({
+            "type": "webdav",
+            "fs": fs,
+            "addr": format!("unix://{}", sock.display()),
+            "vfsOpt": { "CacheMode": "full", "WriteBack": "1h" },
+        }),
+        Duration::from_secs(20),
+    )
+    .expect("webdav serve starts");
+    assert!(started.get("id").is_some());
+    let code = Command::new("curl")
+        .args([
+            "-s",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+            "--unix-socket",
+        ])
+        .arg(sock)
+        .arg("-T")
+        .arg(src)
+        .arg(format!("http://localhost/{name}"))
+        .output()
+        .expect("curl");
+    assert_eq!(String::from_utf8_lossy(&code.stdout), "201", "PUT accepted");
+}
+
+#[test]
+fn a_waiting_upload_left_by_a_killed_daemon_is_found_and_finished_without_a_mount() {
+    if !new_enough() {
+        eprintln!("rclone 1.76.0 or newer is not first on PATH; skipping");
+        return;
+    }
+    let base = std::env::temp_dir().join(format!("esp-servecheck-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (dst, cache, cfgdir, run) = (
+        base.join("dst"),
+        base.join("cache"),
+        base.join("cfg"),
+        base.join("run"),
+    );
+    for d in [&dst, &cache, &cfgdir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(
+        cfgdir.join("rclone.conf"),
+        format!(
+            "[tgt]\ntype = alias\nremote = {}\n\n[broken]\ntype = sftp\nhost = 127.0.0.1\nport = 1\nuser = nobody\n",
+            dst.display()
+        ),
+    )
+    .unwrap();
+    std::env::set_var("RCLONE_CONFIG", cfgdir.join("rclone.conf"));
+    std::env::set_var("RCLONE_CACHE_DIR", &cache);
+    std::env::set_var("XDG_RUNTIME_DIR", &run);
+    std::fs::create_dir_all(&run).unwrap();
+
+    // 3 MB of data, left waiting in the cache by a daemon that is then SIGKILLed.
+    let src = base.join("movie.bin");
+    let data: Vec<u8> = (0..3_000_000u32)
+        .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+        .collect();
+    std::fs::write(&src, &data).unwrap();
+    let rcd1 = Rcd::start().expect("first rcd");
+    leave_waiting(
+        rcd1.port(),
+        "tgt:films",
+        &base.join("put.sock"),
+        &src,
+        "movie.bin",
+    );
+    let pid = rcd1.pid().expect("pid");
+    unsafe {
+        libc::kill(pid as i32, libc::SIGKILL);
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    drop(rcd1);
+    assert!(
+        !dst.join("films").join("movie.bin").exists(),
+        "not uploaded yet"
+    );
+
+    // A fresh daemon. The serve-check opens a VFS for the fs (no mount), rclone reloads its cache and
+    // reports the file as waiting; the server stays up so rclone finishes it.
+    let rcd = Rcd::start().expect("second rcd");
+    let port = rcd.port();
+    let check = serve_check(port, "tgt:films", true);
+    match &check.pending {
+        Pending::Waiting { files, .. } => assert_eq!(*files, 1),
+        other => panic!("expected Waiting, got {other:?}"),
+    }
+    let id = check
+        .serve_id
+        .clone()
+        .expect("server kept while uploads wait");
+    assert!(check.cache_path.is_some(), "rclone reported its cache path");
+    // The socket lives in our private run dir, and the only TCP listener is rcd itself.
+    let sockets: Vec<PathBuf> = std::fs::read_dir(run.join("oortery"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(sockets.len(), 1, "{sockets:?}");
+
+    // rclone finishes the upload; the queue drains; the file arrives intact.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (q, st) = ask_vfs(port, "tgt:films").expect("vfs answers");
+        let p = esp_core::pending::judge(&q, &st, 0, true);
+        if p.is_clear() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never drained: {p:?}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let landed = dst.join("films").join("movie.bin");
+    assert_eq!(sha256(&landed), sha256(&src), "byte-identical");
+
+    // A second check now reads Clear and leaves nothing running.
+    stop_serve(port, &id).expect("stop");
+    let again = serve_check(port, "tgt:films", true);
+    assert_eq!(again.pending, Pending::Clear, "{again:?}");
+    assert!(again.serve_id.is_none());
+    assert!(
+        list_serves(port).unwrap().is_empty(),
+        "no server left running"
+    );
+
+    // A remote rclone cannot open, and one that does not exist: Unknown with rclone's words, never Clear.
+    match serve_check(port, "broken:", true).pending {
+        Pending::Unknown { why } => assert!(!why.is_empty()),
+        other => panic!("broken remote must be Unknown, got {other:?}"),
+    }
+    match serve_check(port, "nosuchremote:", true).pending {
+        Pending::Unknown { why } => assert!(why.contains("nosuchremote"), "{why}"),
+        other => panic!("missing remote must be Unknown, got {other:?}"),
+    }
+    assert!(
+        list_serves(port).unwrap().is_empty(),
+        "failed checks leave no server"
+    );
+
+    drop(rcd);
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -174,6 +174,11 @@ impl Rcd {
         Ok(rcd)
     }
 
+    /// The daemon's process id, while it runs.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.borrow().as_ref().map(|c| c.id())
+    }
+
     /// The loopback port the daemon listens on. A worker thread can talk to the daemon with
     /// just this (via `rc_at`), without holding the non-Send handle.
     pub fn port(&self) -> u16 {
@@ -508,8 +513,10 @@ pub fn mount(port: u16, fs: &str, mount_point: &str) -> Result<()> {
     // backend (WebDAV, how Internxt is reached) does not storm the daemon and freeze. `fs` is
     // "<remote>:<path>"; a bare local path (no remote prefix) resolves to the local backend,
     // which gets no overrides. See tuning::mount_tuning_for.
-    let remote = fs.split(':').next().filter(|s| !s.is_empty());
-    let backend = crate::tuning::backend_of(port, remote);
+    // A failed lookup must not silently mount a cloud remote with no cache (write-back would be off).
+    let remote = remote_of(fs);
+    let backend = crate::tuning::backend_of_checked(port, remote)
+        .with_context(|| format!("reading the settings of {fs}"))?;
     let (vfs_opt, mount_opt) = crate::tuning::mount_tuning_for(&backend).as_rc_params();
     rc_at(
         port,
@@ -522,6 +529,14 @@ pub fn mount(port: u16, fs: &str, mount_point: &str) -> Result<()> {
         }),
     )?;
     Ok(())
+}
+
+/// The remote name of an fs string ("name:path"), or None for a bare local path.
+pub fn remote_of(fs: &str) -> Option<&str> {
+    match fs.split_once(':') {
+        Some((name, _)) if !name.is_empty() && !name.contains('/') => Some(name),
+        _ => None,
+    }
 }
 
 /// Ensure `mount_point` is an empty directory ready to mount onto. A previous session can leave a
@@ -1307,11 +1322,11 @@ mod tests {
             extra_args: Vec::new(),
         };
         let rcd = Rcd::start_with(&opts).expect("rcd with a log dir starts");
-        // A mount of a remote that does not exist makes rclone log an error line.
-        let _ = mount(
+        // An rc call on a remote that does not exist: rclone logs the error itself.
+        let _ = rc_at(
             rcd.port(),
-            "no-such-remote-oortery:",
-            base.join("mnt").to_string_lossy().as_ref(),
+            "operations/list",
+            serde_json::json!({ "fs": "no-such-remote-oortery:", "remote": "" }),
         );
         let paths = rc_at(rcd.port(), "config/paths", serde_json::json!({})).unwrap();
         assert_eq!(
