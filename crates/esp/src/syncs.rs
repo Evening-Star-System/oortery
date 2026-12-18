@@ -529,9 +529,26 @@ fn poll_run(
     let mut plan = plan;
     glib::timeout_add_local(Duration::from_millis(250), move || {
         let Some(rcd) = ui_p.rcd.borrow().as_ref().cloned() else {
+            // The engine was dropped mid-run (it died, or the app is closing): put the row back and
+            // stop counting this sync as running, so the tray never says a sync runs forever.
             ui_p.running_jobs.borrow_mut().remove(&job_id);
             if let Some(p) = plan.take() {
                 esp_core::smart::discard(&p);
+            }
+            *running_p.borrow_mut() = None;
+            run_p.set_sensitive(true);
+            run_p.set_icon_name("media-playback-start-symbolic");
+            run_p.set_tooltip_text(Some("Run this sync now"));
+            bar_p.set_visible(false);
+            row_p.set_subtitle(&base);
+            ui_p.active_syncs
+                .set(ui_p.active_syncs.get().saturating_sub(1));
+            ui_p.refresh_active_count();
+            if !ui_p.shutting_down.get() {
+                esp_core::runlog::record_outcome("sync", &job_id, false);
+                esp_core::diag::error(format!(
+                    "Sync \"{name}\" did not finish: the engine stopped"
+                ));
             }
             return glib::ControlFlow::Break;
         };
@@ -589,6 +606,12 @@ fn poll_run(
             Err(e) => {
                 if let Some(p) = plan.take() {
                     esp_core::smart::discard(&p);
+                }
+                if !ui_p.shutting_down.get() {
+                    esp_core::runlog::record_outcome("sync", &job_id, false);
+                    esp_core::diag::error(format!(
+                        "Sync \"{name}\" lost contact with the engine: {e}"
+                    ));
                 }
                 done(format!("{name} lost contact with the engine: {e}"));
                 glib::ControlFlow::Break
