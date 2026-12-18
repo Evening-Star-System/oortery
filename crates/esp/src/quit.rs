@@ -34,7 +34,7 @@ pub fn request(ui: &Rc<Ui>) {
     });
 }
 
-/// Check every mount off the UI thread, and count running syncs and backups.
+/// Check every mount and upload server off the UI thread, and count running syncs and backups.
 async fn gather(ui: &Rc<Ui>) -> PendingWork {
     let running_jobs = ui.active_syncs.get() + ui.active_backups.get();
     let port = ui.rcd.borrow().as_ref().map(|r| r.port());
@@ -43,7 +43,12 @@ async fn gather(ui: &Rc<Ui>) -> PendingWork {
         Some(port) => {
             let (tx, rx) = async_channel::bounded(1);
             std::thread::spawn(move || {
-                let _ = tx.send_blocking(check_mounts(port));
+                // Mounts, plus servers rclone runs to finish uploads for folders that are not mounted.
+                let all = check_mounts(port).and_then(|mut m| {
+                    m.extend(esp_core::session::check_serves(port)?);
+                    Ok(m)
+                });
+                let _ = tx.send_blocking(all);
             });
             match rx.recv().await {
                 Ok(Ok(m)) => m,
@@ -196,11 +201,30 @@ pub fn finish(ui: &Rc<Ui>) {
     release_inhibit(ui);
     esp_core::desktop::prune_places();
     ui.window.set_visible(false);
+    let port = ui.rcd.borrow().as_ref().map(|r| r.port());
     let stopper = ui.rcd.borrow().as_ref().and_then(|r| r.stopper());
     let app = ui.window.application();
     let (tx, rx) = async_channel::bounded(1);
     std::thread::spawn(move || {
+        // While the engine still answers: record what rclone reports, have it unmount and stop its
+        // servers, and decide whether the next start uses Oortery's own cache root.
+        if let (Some(port), true) = (port, stopper.is_some()) {
+            let report = esp_core::session::close(port);
+            match (&report.switched_to, report.held_by.is_empty()) {
+                (Some(root), _) => esp_core::diag::info(format!(
+                    "Nothing is waiting to upload: the next start keeps the upload cache in {}",
+                    root.display()
+                )),
+                (None, false) => esp_core::diag::info(format!(
+                    "The upload cache stays where it is for now: {}",
+                    report.held_by.join("; ")
+                )),
+                (None, true) => {}
+            }
+        }
         let detached = stopper.map(|s| s.run(Duration::from_secs(10))).unwrap_or(0);
+        // An orderly exit (also after Quit Now): the next start trusts what this session recorded.
+        esp_core::session::end();
         let _ = tx.send_blocking(detached);
     });
     glib::spawn_future_local(async move {

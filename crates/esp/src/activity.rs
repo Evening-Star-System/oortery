@@ -277,7 +277,16 @@ pub fn start_polling(ui: &Rc<Ui>) {
                             esp_core::p2p::transfer_bytes_total_at(pt, &key, &home).ok()
                         });
                         let mounts = if check {
-                            esp_core::pending::check_mounts(port).ok()
+                            // Mounts, plus upload servers (folders finishing without a mount), so
+                            // their uploads show here and in the tray like a mount's.
+                            let all = esp_core::pending::check_mounts(port).and_then(|mut m| {
+                                m.extend(esp_core::session::check_serves(port)?);
+                                Ok(m)
+                            });
+                            if let Ok(m) = &all {
+                                esp_core::session::record_checks(m);
+                            }
+                            all.ok()
                         } else {
                             None
                         };

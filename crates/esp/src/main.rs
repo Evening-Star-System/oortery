@@ -90,6 +90,9 @@ pub struct Ui {
     pub watching: Cell<bool>,
     /// The logout inhibit held while uploads are pending.
     pub inhibit_cookie: Cell<Option<u32>>,
+    /// The VFS cache root for this session's engine: Oortery's own once a clean quit has switched it,
+    /// else None (rclone's default). Read once at start, never changed while the app runs.
+    pub cache_root: Option<std::path::PathBuf>,
 }
 
 impl Ui {
@@ -127,7 +130,24 @@ impl Ui {
         if let Some(rcd) = self.rcd.borrow().as_ref() {
             return Ok(rcd.clone());
         }
-        let rcd = Rc::new(esp_core::Rcd::start()?);
+        let opts = esp_core::RcdOpts {
+            cache_dir: self.cache_root.clone(),
+            log_dir: esp_core::rclonelog::log_dir(),
+            extra_args: Vec::new(),
+        };
+        let rcd = Rc::new(esp_core::Rcd::start_with(&opts)?);
+        // Never run against an unexpected cache root: rclone must confirm the one it was given.
+        if let Some(want) = &self.cache_root {
+            let got = rcd.reported_cache_dir();
+            if got.as_deref() != Some(want.to_string_lossy().as_ref()) {
+                drop(rcd);
+                anyhow::bail!(
+                    "the engine reported its upload cache at {} instead of {}",
+                    got.unwrap_or_else(|| "an unknown place".into()),
+                    want.display()
+                );
+            }
+        }
         *self.rcd.borrow_mut() = Some(rcd.clone());
         Ok(rcd)
     }
@@ -868,6 +888,7 @@ fn build_ui(app: &adw::Application) {
         quit_waiting: Cell::new(false),
         watching: Cell::new(false),
         inhibit_cookie: Cell::new(None),
+        cache_root: esp_core::cachedir::root_for_this_session(),
     });
     // The close button. Geometry is remembered first. In background mode, or while finishing uploads
     // before closing, it only hides; otherwise it asks to quit like the menu does (which checks for
@@ -1069,7 +1090,19 @@ fn build_ui(app: &adw::Application) {
     // Bring back whatever the user left mounted last time, so "stay mounted" survives restarts and
     // logins (paired with Start-at-login in Preferences). Quiet and best-effort; a no-op if nothing
     // was mounted.
+    // This session in the upload ledger (what rclone has reported about waiting uploads), before
+    // anything mounts. The cache root was read when `Ui` was built: a file read, decided by the last
+    // clean quit, never here.
+    let names: Vec<String> = esp_core::list_remotes()
+        .map(|r| r.into_iter().map(|r| r.name).collect())
+        .unwrap_or_default();
+    if let Err(e) = esp_core::session::start(&names) {
+        esp_core::diag::error(format!("Could not open the upload ledger: {e:#}"));
+    }
+    esp_core::diag::set_engine_lines(esp_core::session::engine_lines());
+
     mounts::auto_remount(&ui);
+    mounts::start_background_checks(&ui);
 
     // Headless aid: auto-open the add-remote dialog for screenshots.
     if aid("ESP_DIALOG").is_some() {

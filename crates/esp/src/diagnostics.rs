@@ -37,6 +37,47 @@ pub fn present(ui: &Rc<Ui>) {
     note.add_css_class("dim");
     body.append(&note);
 
+    // Remotes Oortery has never used that still keep the upload cache from moving (they could not be
+    // checked, e.g. an expired sign-in). The person may say they do not use them with Oortery; remotes
+    // Oortery has used must be checked and get no such button.
+    let ledger = esp_core::ledger::load();
+    let mut unused: Vec<String> = ledger
+        .entries
+        .values()
+        .filter(|e| !e.used && !e.excluded && e.state == esp_core::ledger::State::Unchecked)
+        .map(|e| e.name.clone())
+        .collect();
+    unused.sort();
+    unused.dedup();
+    unused.retain(|n| !ledger.entries.values().any(|e| &e.name == n && e.used));
+    if esp_core::cachedir::recorded_root().is_none() && !unused.is_empty() {
+        let group = adw::PreferencesGroup::builder()
+            .title("Remotes Oortery could not check")
+            .description(
+                "Oortery keeps rclone's upload cache where it is until every remote has been checked \
+                 for unsent files. If you never use one of these with Oortery, say so here.",
+            )
+            .build();
+        for name in unused {
+            let row = adw::ActionRow::builder().title(name.as_str()).build();
+            let btn = gtk::Button::with_label("Not Used with Oortery");
+            btn.set_valign(gtk::Align::Center);
+            let (ui_b, n) = (ui.clone(), name.clone());
+            btn.connect_clicked(move |b| {
+                let ok = esp_core::ledger::update(|l| l.exclude(&n).is_ok()).unwrap_or(false);
+                if ok {
+                    b.set_sensitive(false);
+                    esp_core::diag::info(format!("{n} marked as not used with Oortery"));
+                    esp_core::diag::set_engine_lines(esp_core::session::engine_lines());
+                    ui_b.toast(&format!("{n} will not hold up the upload cache"));
+                }
+            });
+            row.add_suffix(&btn);
+            group.add(&row);
+        }
+        body.append(&group);
+    }
+
     let text = esp_core::diag::export_full();
     let shown = text.clone();
     let view = gtk::TextView::new();

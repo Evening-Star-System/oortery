@@ -4,6 +4,7 @@
 
 use crate::Ui;
 use adw::prelude::*;
+use esp_core::pending::{MountCheck, Pending};
 use gtk::glib;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -200,27 +201,13 @@ fn mount(ui: &Rc<Ui>, name: &str) {
     // Mount INSIDE the remote's landing root (the bucket) when one is set. Object-store keys are
     // scoped to a single bucket and cannot list the account root, so mounting `name:` shows an empty
     // folder even though the bucket has files. Syncs already do this; mounts must too.
-    let root = esp_core::roots::get(name).unwrap_or_default();
-    let fs = if root.is_empty() {
-        format!("{name}:")
-    } else {
-        format!("{name}:{root}")
-    };
+    let fs = esp_core::session::fs_for(name);
     // Keep the fs string for a post-mount cache pre-warm (the mount thread consumes its own copy).
     let fs_warm = fs.clone();
     let (port, fs, point_t) = (rcd.port(), fs, point.clone());
     std::thread::spawn(move || {
-        // Check the upload queue the moment the mount is up, before anyone can save into it: rclone
-        // re-queues the previous session's unfinished uploads while mounting, so whatever is queued
-        // now is exactly what is being resumed.
-        let res =
-            esp_core::mount(port, &fs, &point_t).map(|()| {
-                match esp_core::pending::check_mount(port, &point_t) {
-                    Some(esp_core::pending::MountCheck::Known(s)) => s.queued.len(),
-                    _ => 0,
-                }
-            });
-        let _ = tx.send_blocking(res.map_err(|e| e.to_string()));
+        let res = mount_sharing_serves(port, &fs, &point_t);
+        let _ = tx.send_blocking(res);
     });
     let (ui_c, name_c, point_c) = (ui.clone(), name.to_string(), point);
     glib::spawn_future_local(async move {
@@ -258,6 +245,65 @@ fn mount(ui: &Rc<Ui>, name: &str) {
     });
 }
 
+/// Mount `fs` at `point` without ever opening a second VFS on the same cache (rclone's docs: two VFSes
+/// on one cache can corrupt data). A serve-check still finishing uploads for the SAME fs is shared:
+/// rclone reuses a VFS for the same fs and equal options, and both use the mount tuning. One for an
+/// overlapping fs of the same remote must finish first. After mounting, rclone must report exactly one
+/// VFS for the fs; then the serve is stopped and its uploads carry on under the mount. Returns how many
+/// uploads rclone resumed from an earlier session.
+fn mount_sharing_serves(port: u16, fs: &str, point: &str) -> Result<usize, String> {
+    use esp_core::pending::{list_serves, serve_check, stop_serve, MountCheck};
+    let name = fs.split(':').next().unwrap_or(fs).to_string();
+    let serves = list_serves(port).map_err(|e| e.to_string())?;
+    let mut same: Option<String> = None;
+    for (id, sfs) in serves
+        .into_iter()
+        .filter(|(_, sfs)| sfs.split(':').next() == Some(name.as_str()))
+    {
+        if sfs == fs {
+            same = Some(id);
+            continue;
+        }
+        // An overlapping folder of the same remote: stop it only when rclone says nothing waits.
+        let c = serve_check(port, &sfs, true);
+        esp_core::session::record_serve_check(&sfs, &c);
+        if c.pending.is_clear() {
+            let _ = stop_serve(port, &id);
+        } else {
+            return Err(format!(
+                "Oortery is still finishing earlier uploads to {name}. Connect it again once they are done."
+            ));
+        }
+    }
+    esp_core::mount(port, fs, point).map_err(|e| e.to_string())?;
+    // Exactly one VFS for this fs: rclone's own lookup errors with "more than one VFS active" otherwise.
+    if let Err(e) = esp_core::pending::ask_vfs(port, fs) {
+        let msg = format!("{e:#}");
+        if msg.contains("more than one VFS") {
+            let _ = esp_core::unmount(port, point);
+            esp_core::diag::error(format!(
+                "Mounting {fs} opened a second copy of its upload cache; undone ({msg})"
+            ));
+            return Err(format!(
+                "{name} could not be connected safely right now. Try again in a minute."
+            ));
+        }
+    }
+    if let Some(id) = same {
+        let _ = stop_serve(port, &id);
+    }
+    // Check the upload queue the moment the mount is up: rclone re-queues the previous session's
+    // unfinished uploads while mounting, so whatever is queued now is exactly what is being resumed.
+    let check = esp_core::pending::check_mount(port, point);
+    if let Some(c) = &check {
+        esp_core::session::record_checks(std::slice::from_ref(c));
+    }
+    Ok(match check {
+        Some(MountCheck::Known(s)) => s.queued.len(),
+        _ => 0,
+    })
+}
+
 /// Confirm removing a remote, then unmount it first if it is mounted (so the OS file manager updates
 /// and no stale mount lingers), delete its connection config, and refresh every page. Removing a
 /// remote never deletes the files in the cloud, only the connection here.
@@ -283,34 +329,343 @@ pub(crate) fn confirm_remove_remote(ui: &Rc<Ui>, name: &str) {
     dialog.present(Some(&ui.window));
 }
 
-/// Unmount the remote if it is mounted, then delete its config and refresh everything.
-fn remove_now(ui: &Rc<Ui>, name: &str) {
-    let point = point_for(name);
-    let mounted = ui
-        .rcd
-        .borrow()
-        .as_ref()
-        .map(|rcd| esp_core::is_mounted(rcd.port(), Path::new(&point)))
-        .unwrap_or(false);
+/// Run `f` on a worker thread and wait for its answer without blocking the UI.
+async fn on_worker<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let _ = tx.send_blocking(f());
+    });
+    rx.recv().await.ok()
+}
 
-    if mounted {
-        if let Some(rcd) = ui.rcd.borrow().as_ref().cloned() {
-            ui.toast(&format!("Unmounting {name}\u{2026}"));
-            let (tx, rx) = async_channel::bounded(1);
-            let (port, point_t) = (rcd.port(), point);
-            std::thread::spawn(move || {
-                let _ =
-                    tx.send_blocking(esp_core::unmount(port, &point_t).map_err(|e| e.to_string()));
-            });
-            let (ui_c, name_c) = (ui.clone(), name.to_string());
-            glib::spawn_future_local(async move {
-                let _ = rx.recv().await; // proceed whether or not the unmount reported success
-                finish_remove(&ui_c, &name_c);
-            });
-            return;
+/// rclone's answer for a mounted remote, as a `Pending`.
+fn mount_pending(port: u16, point: &str) -> Pending {
+    match esp_core::pending::check_mount(port, point) {
+        Some(c) => {
+            esp_core::session::record_checks(std::slice::from_ref(&c));
+            match c {
+                MountCheck::Known(s) if s.is_idle() => Pending::Clear,
+                MountCheck::Known(s) => Pending::Waiting {
+                    files: s.queued.len(),
+                    bytes: s.bytes(),
+                    writers: s.writers,
+                    uploading: s.queued.iter().filter(|f| f.uploading).count(),
+                    errored: 0,
+                },
+                MountCheck::Unknown { why, .. } => Pending::Unknown { why },
+            }
+        }
+        None => Pending::Unknown {
+            why: "the engine no longer lists this folder".into(),
+        },
+    }
+}
+
+/// rclone's answer for an unmounted remote: serve-checks of the fs Oortery uses and, when different,
+/// the bare `name:` (which covers uploads left under an earlier landing root). One at a time; a check
+/// that finds uploads keeps its server up so rclone finishes them.
+fn unmounted_pending(port: u16, name: &str) -> Pending {
+    let fs = esp_core::session::fs_for(name);
+    let bare = format!("{name}:");
+    let mut keys = vec![fs.clone()];
+    if bare != fs {
+        keys.push(bare);
+    }
+    let mut total: Option<Pending> = None;
+    for key in keys {
+        let c = esp_core::pending::serve_check(port, &key, true);
+        esp_core::session::record_serve_check(&key, &c);
+        total = Some(match (total, c.pending) {
+            (None, p) => p,
+            (Some(Pending::Unknown { why }), _) | (Some(_), Pending::Unknown { why }) => {
+                Pending::Unknown { why }
+            }
+            (Some(Pending::Clear), p) | (Some(p), Pending::Clear) => p,
+            (
+                Some(Pending::Waiting { files, bytes, .. }),
+                Pending::Waiting {
+                    files: f2,
+                    bytes: b2,
+                    ..
+                },
+            ) => Pending::Waiting {
+                files: files + f2,
+                bytes: bytes + b2,
+                writers: 0,
+                uploading: 0,
+                errored: 0,
+            },
+        });
+        // Never open the second (overlapping) VFS while the first still has uploads running.
+        if !matches!(total, Some(Pending::Clear)) {
+            break;
         }
     }
-    finish_remove(ui, name);
+    total.unwrap_or(Pending::Clear)
+}
+
+fn waiting_line(files: usize, bytes: i64) -> String {
+    format!(
+        "{files} file{} ({})",
+        if files == 1 { "" } else { "s" },
+        crate::syncs::human_bytes(bytes)
+    )
+}
+
+/// Remove a remote without throwing away anything waiting to upload to it. rclone is asked first
+/// (its live mount, or a serve-check when not mounted); only a Clear answer, a Clean unmount, and a
+/// second Clear answer lead to deleting the connection. Its cache is then freed by rclone's own
+/// eviction, and only in Oortery's own cache root.
+fn remove_now(ui: &Rc<Ui>, name: &str) {
+    let rcd = match ui.ensure_rcd() {
+        Ok(r) => r,
+        Err(e) => {
+            ui.error(&format!("Could not check {name} for unsent uploads: {e}"));
+            return;
+        }
+    };
+    let (ui, name, port) = (ui.clone(), name.to_string(), rcd.port());
+    glib::spawn_future_local(async move {
+        let point = point_for(&name);
+        let mounted = esp_core::is_mounted(port, Path::new(&point));
+        let (n, p) = (name.clone(), point.clone());
+        let first = on_worker(move || {
+            if mounted {
+                mount_pending(port, &p)
+            } else {
+                unmounted_pending(port, &n)
+            }
+        })
+        .await
+        .unwrap_or(Pending::Unknown {
+            why: "the check did not finish".into(),
+        });
+        match first {
+            Pending::Clear => {}
+            Pending::Waiting { files, bytes, .. } => {
+                ask_finish_first(&ui, &name, files, bytes, mounted);
+                return;
+            }
+            Pending::Unknown { why } => {
+                ask_unknown_remove(&ui, &name, &why, mounted);
+                return;
+            }
+        }
+        if mounted {
+            ui.toast(&format!("Disconnecting {name}\u{2026}"));
+            let pt = point.clone();
+            match on_worker(move || esp_core::unmount(port, &pt).map_err(|e| e.to_string())).await {
+                Some(Ok(esp_core::Unmounted::Clean)) => {}
+                Some(Ok(esp_core::Unmounted::Detached)) => {
+                    refresh(&ui);
+                    ui.error(&format!(
+                        "Something still has files open in {name}. Close it and try Remove again."
+                    ));
+                    return;
+                }
+                Some(Err(e)) => {
+                    ui.error(&format!(
+                        "Could not disconnect {name}, nothing was removed: {e}"
+                    ));
+                    return;
+                }
+                None => return,
+            }
+        }
+        // Ask again now that nothing is mounted (a write may have landed in between).
+        let n = name.clone();
+        let again = on_worker(move || unmounted_pending(port, &n)).await;
+        match again {
+            Some(Pending::Clear) => {}
+            Some(Pending::Waiting { files, bytes, .. }) => {
+                ask_finish_first(&ui, &name, files, bytes, false);
+                return;
+            }
+            Some(Pending::Unknown { why }) => {
+                ask_unknown_remove(&ui, &name, &why, false);
+                return;
+            }
+            None => return,
+        }
+        // Free its cache the rclone way, only in Oortery's own cache root.
+        if ui.cache_root.is_some() {
+            let n = name.clone();
+            let freed = on_worker(move || {
+                let fs = esp_core::session::fs_for(&n);
+                esp_core::pending::evict_cache(port, &fs)
+            })
+            .await;
+            if let Some(Err(e)) = freed {
+                esp_core::diag::info(format!("Freeing the cache of {name}: {e:#}"));
+            }
+        }
+        let _ = esp_core::ledger::update(|l| {
+            l.forget(&name);
+            true
+        });
+        finish_remove(&ui, &name);
+    });
+}
+
+/// Uploads are waiting: offer to finish them first (no mount needed), never to throw them away.
+fn ask_finish_first(ui: &Rc<Ui>, name: &str, files: usize, bytes: i64, mounted: bool) {
+    let dialog = adw::AlertDialog::new(
+        Some(&format!("{name} still has uploads to finish")),
+        Some(&format!(
+            "{} have not finished uploading to {name}. Removing {name} now would throw them away.\n\n\
+             Oortery can finish them first, without opening the folder. You can keep using the app.",
+            waiting_line(files, bytes)
+        )),
+    );
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("finish", "Finish uploading first");
+    dialog.set_response_appearance("finish", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("finish"));
+    dialog.set_close_response("cancel");
+    let (ui2, name2) = (ui.clone(), name.to_string());
+    dialog.connect_response(None, move |_, resp| {
+        if resp == "finish" {
+            finish_then_offer_remove(&ui2, &name2, mounted);
+        }
+    });
+    dialog.present(Some(&ui.window));
+}
+
+/// Watch rclone finish the uploads (the mount, or the serve-check left running), then ask whether to
+/// remove now. Activity shows the uploads meanwhile.
+fn finish_then_offer_remove(ui: &Rc<Ui>, name: &str, mounted: bool) {
+    let Some(port) = ui.rcd.borrow().as_ref().map(|r| r.port()) else {
+        return;
+    };
+    ui.toast(&format!(
+        "Finishing uploads to {name}. Activity shows the progress."
+    ));
+    crate::quit::watch(ui);
+    let (ui, name) = (ui.clone(), name.to_string());
+    glib::spawn_future_local(async move {
+        let fs = esp_core::session::fs_for(&name);
+        let point = point_for(&name);
+        loop {
+            glib::timeout_future(std::time::Duration::from_secs(5)).await;
+            if ui.shutting_down.get() {
+                return;
+            }
+            let (f, p) = (fs.clone(), point.clone());
+            let state = on_worker(move || {
+                if mounted {
+                    mount_pending(port, &p)
+                } else {
+                    match esp_core::pending::ask_vfs(port, &f) {
+                        Ok((q, st)) => esp_core::pending::judge(&q, &st, 0, true),
+                        // The server is gone (stopped elsewhere): ask afresh.
+                        Err(_) => esp_core::pending::serve_check(port, &f, true).pending,
+                    }
+                }
+            })
+            .await;
+            match state {
+                Some(Pending::Waiting { .. }) => continue,
+                Some(Pending::Clear) => break,
+                Some(Pending::Unknown { why }) => {
+                    ui.error(&format!("Could not follow the uploads to {name}: {why}"));
+                    return;
+                }
+                None => return,
+            }
+        }
+        let dialog = adw::AlertDialog::new(
+            Some(&format!("Uploads to {name} finished")),
+            Some(&format!("Everything reached {name}. Remove it now?")),
+        );
+        dialog.add_response("keep", "Keep It");
+        dialog.add_response("remove", "Remove");
+        dialog.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("keep"));
+        dialog.set_close_response("keep");
+        let (ui2, name2) = (ui.clone(), name.clone());
+        dialog.connect_response(None, move |_, resp| {
+            if resp == "remove" {
+                remove_now(&ui2, &name2);
+            }
+        });
+        ui.window.set_visible(true);
+        dialog.present(Some(&ui.window));
+    });
+}
+
+/// rclone could not be asked (the remote cannot be opened: expired sign-in, closed account). Offer to
+/// try again, or to remove the connection while leaving anything unsent where rclone keeps it.
+fn ask_unknown_remove(ui: &Rc<Ui>, name: &str, why: &str, mounted: bool) {
+    let last = esp_core::ledger::load()
+        .entries
+        .values()
+        .filter(|e| e.name == name && e.state == esp_core::ledger::State::Waiting)
+        .map(|e| (e.files, e.bytes))
+        .fold((0usize, 0i64), |a, b| (a.0 + b.0, a.1 + b.1));
+    let mut body = format!("Oortery could not check {name} for unsent uploads: {why}");
+    if last.0 > 0 {
+        body.push_str(&format!(
+            "\n\nLast time it was checked, {} were waiting.",
+            waiting_line(last.0, last.1)
+        ));
+    }
+    body.push_str(
+        "\n\nIf you remove it anyway, anything unsent stays on this computer in rclone's cache; \
+         Oortery deletes nothing. Adding a remote with the same name later lets rclone finish it.",
+    );
+    let dialog = adw::AlertDialog::new(Some(&format!("Could not check {name}")), Some(&body));
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("leave", "Remove, Keep Unsent Files Here");
+    dialog.add_response("retry", "Try Again");
+    dialog.set_response_appearance("leave", adw::ResponseAppearance::Destructive);
+    dialog.set_default_response(Some("retry"));
+    dialog.set_close_response("cancel");
+    let (ui2, name2) = (ui.clone(), name.to_string());
+    dialog.connect_response(None, move |_, resp| match resp {
+        "retry" => remove_now(&ui2, &name2),
+        "leave" => remove_leaving_unsent(&ui2, &name2, mounted),
+        _ => {}
+    });
+    dialog.present(Some(&ui.window));
+}
+
+/// Remove the connection, leaving anything unsent in rclone's cache (recorded as Orphaned, shown in
+/// Diagnostics and when a remote of that name is added again). A mounted remote must unmount Clean.
+fn remove_leaving_unsent(ui: &Rc<Ui>, name: &str, mounted: bool) {
+    let (ui, name) = (ui.clone(), name.to_string());
+    glib::spawn_future_local(async move {
+        if mounted {
+            let Some(port) = ui.rcd.borrow().as_ref().map(|r| r.port()) else {
+                return;
+            };
+            let pt = point_for(&name);
+            match on_worker(move || esp_core::unmount(port, &pt).map_err(|e| e.to_string())).await {
+                Some(Ok(esp_core::Unmounted::Clean)) => {}
+                Some(Ok(esp_core::Unmounted::Detached)) => {
+                    ui.error(&format!(
+                        "Something still has files open in {name}. Close it and try Remove again."
+                    ));
+                    return;
+                }
+                Some(Err(e)) => {
+                    ui.error(&format!(
+                        "Could not disconnect {name}, nothing was removed: {e}"
+                    ));
+                    return;
+                }
+                None => return,
+            }
+        }
+        let _ = esp_core::ledger::update(|l| {
+            l.orphan(&name);
+            true
+        });
+        esp_core::diag::info(format!(
+            "Removed {name} while it could not be checked; anything unsent stays in rclone's cache"
+        ));
+        esp_core::diag::set_engine_lines(esp_core::session::engine_lines());
+        finish_remove(&ui, &name);
+    });
 }
 
 fn finish_remove(ui: &Rc<Ui>, name: &str) {
@@ -328,33 +683,282 @@ fn finish_remove(ui: &Rc<Ui>, name: &str) {
     }
 }
 
+/// Disconnect a mounted remote. Uploads still waiting are named first; the person can wait for them,
+/// disconnect anyway (they stay saved and start over next time), or cancel.
 fn unmount(ui: &Rc<Ui>, name: &str) {
     let Some(rcd) = ui.rcd.borrow().as_ref().cloned() else {
         refresh(ui);
         return;
     };
-    // Unmount off the UI thread too, for the same reason (a busy mount can be slow to release).
-    ui.toast(&format!("Unmounting {name}\u{2026}"));
-    let (tx, rx) = async_channel::bounded(1);
-    let (port, point_t) = (rcd.port(), point_for(name));
-    std::thread::spawn(move || {
-        let _ = tx.send_blocking(esp_core::unmount(port, &point_t).map_err(|e| e.to_string()));
+    let (ui, name, port) = (ui.clone(), name.to_string(), rcd.port());
+    glib::spawn_future_local(async move {
+        let p = point_for(&name);
+        let state = on_worker(move || mount_pending(port, &p))
+            .await
+            .unwrap_or(Pending::Unknown {
+                why: "the check did not finish".into(),
+            });
+        if state.is_clear() {
+            do_unmount(&ui, &name);
+        } else {
+            ask_unmount(&ui, &name, &state);
+        }
     });
+}
+
+/// The words for the Unmount dialog (tested apart from the widgets).
+pub(crate) fn unmount_dialog_text(name: &str, state: &Pending) -> (String, String) {
+    match state {
+        Pending::Waiting {
+            files,
+            bytes,
+            writers,
+            ..
+        } => {
+            let mut body = String::new();
+            if *files > 0 {
+                body.push_str(&format!(
+                    "{} left to upload. ",
+                    waiting_line(*files, *bytes)
+                ));
+            }
+            if *writers > 0 {
+                body.push_str(&format!(
+                    "{writers} file{} still being saved into it. ",
+                    if *writers == 1 { " is" } else { "s are" }
+                ));
+            }
+            body.push_str(&format!(
+                "If you disconnect now, these uploads stop. They stay saved on this computer and \
+                 start over the next time you connect {name}."
+            ));
+            (format!("{name} is still uploading"), body)
+        }
+        Pending::Unknown { why } => (
+            format!("Could not check uploads to {name}"),
+            format!(
+                "Oortery could not ask the engine what is still uploading ({why}). If anything is, \
+                 disconnecting stops it; it stays saved on this computer and starts over the next \
+                 time you connect {name}."
+            ),
+        ),
+        Pending::Clear => (format!("Disconnect {name}?"), String::new()),
+    }
+}
+
+fn ask_unmount(ui: &Rc<Ui>, name: &str, state: &Pending) {
+    let (title, body) = unmount_dialog_text(name, state);
+    let dialog = adw::AlertDialog::new(Some(&title), Some(&body));
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("now", "Disconnect Now");
+    dialog.add_response("wait", "Wait, Then Disconnect");
+    dialog.set_response_appearance("wait", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("wait"));
+    dialog.set_close_response("cancel");
+    let (ui2, name2) = (ui.clone(), name.to_string());
+    dialog.connect_response(None, move |_, resp| match resp {
+        "now" => do_unmount(&ui2, &name2),
+        "wait" => wait_then_unmount(&ui2, &name2),
+        _ => {}
+    });
+    dialog.present(Some(&ui.window));
+}
+
+/// Wait for rclone to finish, then disconnect. A toast offers "Stop Waiting"; 30 s of checks that
+/// cannot be answered end the wait and show the dialog again with the reason.
+fn wait_then_unmount(ui: &Rc<Ui>, name: &str) {
+    let Some(port) = ui.rcd.borrow().as_ref().map(|r| r.port()) else {
+        return;
+    };
+    let stop = Rc::new(std::cell::Cell::new(false));
+    let toast = adw::Toast::new(&format!("Waiting for uploads to {name} to finish"));
+    toast.set_button_label(Some("Stop Waiting"));
+    toast.set_timeout(0);
+    {
+        let (stop, name) = (stop.clone(), name.to_string());
+        let ui = ui.clone();
+        toast.connect_button_clicked(move |_| {
+            stop.set(true);
+            ui.toast(&format!("{name} stays connected"));
+        });
+    }
+    ui.toasts.add_toast(toast.clone());
+    crate::quit::watch(ui);
+    let (ui, name) = (ui.clone(), name.to_string());
+    glib::spawn_future_local(async move {
+        let mut unknown_since: Option<std::time::Instant> = None;
+        loop {
+            glib::timeout_future(std::time::Duration::from_secs(5)).await;
+            if stop.get() || ui.shutting_down.get() {
+                return;
+            }
+            let p = point_for(&name);
+            let state = on_worker(move || mount_pending(port, &p)).await;
+            match state {
+                Some(Pending::Clear) => break,
+                Some(Pending::Waiting { .. }) => unknown_since = None,
+                Some(other @ Pending::Unknown { .. }) => {
+                    let since = *unknown_since.get_or_insert_with(std::time::Instant::now);
+                    if since.elapsed() >= std::time::Duration::from_secs(30) {
+                        toast.dismiss();
+                        ask_unmount(&ui, &name, &other);
+                        return;
+                    }
+                }
+                None => return,
+            }
+        }
+        toast.dismiss();
+        do_unmount(&ui, &name);
+    });
+}
+
+fn do_unmount(ui: &Rc<Ui>, name: &str) {
+    let Some(rcd) = ui.rcd.borrow().as_ref().cloned() else {
+        refresh(ui);
+        return;
+    };
+    // Unmount off the UI thread (a busy mount can be slow to release).
+    ui.toast(&format!("Disconnecting {name}\u{2026}"));
+    let (port, point_t) = (rcd.port(), point_for(name));
     let (ui_c, name_c) = (ui.clone(), name.to_string());
     glib::spawn_future_local(async move {
-        match rx.recv().await {
-            Ok(Ok(())) => {
+        let res =
+            on_worker(move || esp_core::unmount(port, &point_t).map_err(|e| e.to_string())).await;
+        match res {
+            Some(Ok(how)) => {
                 esp_core::desktop::remove_place(&point_for(&name_c));
                 // The user chose to unmount, so do not auto-remount it next time.
                 let _ = esp_core::mountkeep::forget(&name_c);
                 refresh(&ui_c);
-                ui_c.toast(&format!("Unmounted {name_c}"));
+                ui_c.toast(&match how {
+                    esp_core::Unmounted::Clean => format!("Disconnected {name_c}"),
+                    esp_core::Unmounted::Detached => format!(
+                        "Disconnected {name_c}. Something still had files open, so it finishes \
+                         disconnecting when that closes."
+                    ),
+                });
             }
-            Ok(Err(e)) => {
+            Some(Err(e)) => {
                 refresh(&ui_c);
-                ui_c.toast(&format!("Could not unmount {name_c}: {e}"));
+                ui_c.toast(&format!("Could not disconnect {name_c}: {e}"));
             }
-            Err(_) => {}
+            None => {}
         }
     });
+}
+
+/// After start: check, one remote at a time, the remotes the ledger has not heard about (first run,
+/// after an unclean exit, new remotes), the rclone way. Skips remotes that are mounted or served (their
+/// own VFS answers), respects backoff, and on the legacy cache root waits while another rclone that
+/// holds a VFS is running (rclone's docs: two rclones on one cache can corrupt data). A check that finds
+/// uploads leaves rclone finishing them and says so.
+pub fn start_background_checks(ui: &Rc<Ui>) {
+    let ui = ui.clone();
+    glib::spawn_future_local(async move {
+        // Let the remembered mounts come up first.
+        glib::timeout_future(std::time::Duration::from_secs(20)).await;
+        let due = esp_core::ledger::load().due_checks(esp_core::now_unix());
+        if due.is_empty() || ui.shutting_down.get() {
+            esp_core::diag::set_engine_lines(esp_core::session::engine_lines());
+            return;
+        }
+        let rcd = match ui.ensure_rcd() {
+            Ok(r) => r,
+            Err(e) => {
+                esp_core::diag::error(format!("Upload checks could not start the engine: {e:#}"));
+                return;
+            }
+        };
+        let (port, pid, legacy) = (rcd.port(), rcd.pid(), ui.cache_root.is_none());
+        let (tx, rx) = async_channel::unbounded::<(String, Pending)>();
+        std::thread::spawn(move || {
+            if legacy {
+                let others = esp_core::cachedir::other_vfs_holders(pid);
+                if !others.is_empty() {
+                    esp_core::diag::info(format!(
+                        "Upload checks wait: another rclone is running ({})",
+                        others.join("; ")
+                    ));
+                    return;
+                }
+            }
+            let busy: Vec<String> = esp_core::list_mounts(port)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|m| m.fs)
+                .chain(
+                    esp_core::pending::list_serves(port)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(_, fs)| fs),
+                )
+                .map(|fs| esp_core::ledger::name_of(&fs).to_string())
+                .collect();
+            let mut seen = std::collections::HashSet::new();
+            for fs in due {
+                let name = esp_core::ledger::name_of(&fs).to_string();
+                if busy.contains(&name) || !seen.insert(fs.clone()) {
+                    continue;
+                }
+                let c = esp_core::pending::serve_check(port, &fs, true);
+                esp_core::session::record_serve_check(&fs, &c);
+                let waiting = !c.pending.is_clear();
+                let _ = tx.send_blocking((fs, c.pending));
+                // Never open an overlapping VFS of the same remote while one is still uploading.
+                if waiting {
+                    break;
+                }
+            }
+        });
+        while let Ok((fs, pending)) = rx.recv().await {
+            let name = esp_core::ledger::name_of(&fs).to_string();
+            match pending {
+                Pending::Waiting { files, .. } if files > 0 => {
+                    crate::quit::notice_resumed(&ui, &name, files);
+                }
+                Pending::Unknown { why } => {
+                    esp_core::diag::info(format!(
+                        "Could not check {name} for unsent uploads: {why}"
+                    ));
+                }
+                _ => {}
+            }
+        }
+        esp_core::diag::set_engine_lines(esp_core::session::engine_lines());
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unmount_dialog_words_are_honest() {
+        let (t, b) = unmount_dialog_text(
+            "Internxt",
+            &Pending::Waiting {
+                files: 11,
+                bytes: 12_000_000_000,
+                writers: 1,
+                uploading: 4,
+                errored: 0,
+            },
+        );
+        assert_eq!(t, "Internxt is still uploading");
+        assert!(b.starts_with("11 files ("), "{b}");
+        assert!(b.contains("1 file is still being saved into it."), "{b}");
+        assert!(
+            b.contains("start over the next time you connect Internxt"),
+            "{b}"
+        );
+        let (t, b) = unmount_dialog_text(
+            "R2",
+            &Pending::Unknown {
+                why: "timed out".into(),
+            },
+        );
+        assert_eq!(t, "Could not check uploads to R2");
+        assert!(b.contains("timed out") && b.contains("starts over"), "{b}");
+    }
 }

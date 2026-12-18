@@ -306,6 +306,7 @@ fn preset_page(
     // Pre-fill a sensible name so connecting is not gated on inventing one first; still editable.
     name_row.set_text(preset.name);
     gname.add(&name_row);
+    warn_unsent_under_name(&gname, &name_row);
     prefs.add(&gname);
 
     // A handheld "set it up" section: the plain-language note, then a numbered walkthrough, so a
@@ -489,6 +490,7 @@ fn config_page(
     let gname = adw::PreferencesGroup::builder().title("New remote").build();
     let name_row = adw::EntryRow::builder().title("Name").build();
     gname.add(&name_row);
+    warn_unsent_under_name(&gname, &name_row);
     prefs.add(&gname);
 
     let header = adw::HeaderBar::new();
@@ -956,4 +958,36 @@ fn config_value_page(
             }
         });
     });
+}
+
+/// When the chosen name belongs to a removed remote that left unsent files in rclone's cache, say so
+/// under the name field: using that name lets rclone upload them into THIS account (its documented
+/// "next time rclone is run" behaviour). The person can keep the name or pick another.
+fn warn_unsent_under_name(group: &adw::PreferencesGroup, name_row: &adw::EntryRow) {
+    let update = {
+        let group = group.clone();
+        move |name: &str| {
+            let ledger = esp_core::ledger::load();
+            let left = ledger.orphaned(name.trim());
+            let files: usize = left.iter().map(|e| e.files).sum();
+            if left.is_empty() {
+                group.set_description(None);
+            } else if files > 0 {
+                group.set_description(Some(&format!(
+                    "{files} unsent file{} from an earlier remote named {} are still waiting. Using \
+                     this name will upload them to this account. Pick another name to keep them apart.",
+                    if files == 1 { "" } else { "s" },
+                    name.trim()
+                )));
+            } else {
+                group.set_description(Some(&format!(
+                    "An earlier remote named {} may have left unsent files. Using this name may upload \
+                     them to this account. Pick another name to keep them apart.",
+                    name.trim()
+                )));
+            }
+        }
+    };
+    update(&name_row.text());
+    name_row.connect_changed(move |row| update(&row.text()));
 }
