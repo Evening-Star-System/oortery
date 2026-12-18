@@ -283,11 +283,14 @@ impl Ledger {
     }
 
     /// Mark everything recorded for `name` Orphaned (the remote was removed while rclone could not be
-    /// asked).
-    pub fn orphan(&mut self, name: &str) {
+    /// asked). `cache` is where rclone keeps that remote's cache, recorded where no check said so.
+    pub fn orphan(&mut self, name: &str, cache: Option<String>) {
         for e in self.entries.values_mut().filter(|e| e.name == name) {
             if e.state != State::Drained {
                 e.state = State::Orphaned;
+                if e.cache_path.is_none() {
+                    e.cache_path = cache.clone();
+                }
             }
         }
         self.entries
@@ -371,6 +374,40 @@ mod tests {
             ("Internxt".into(), "Internxt:".into()),
             ("R2".into(), "R2:bucket".into()),
         ]
+    }
+
+    #[test]
+    fn a_remote_is_checked_in_the_background_at_most_once_per_session() {
+        let mut l = Ledger::default();
+        l.begin_session("s1", &remotes());
+        let now = 1_000;
+        let due = l.due_checks(now);
+        assert_eq!(due.len(), 3, "{due:?}");
+        // Every answer the background pass can get takes the entry out of this session's checks.
+        l.observe(
+            "Internxt:",
+            &Observation::Unknown {
+                why: "sign-in".into(),
+            },
+            "s1",
+            now,
+        );
+        l.observe(
+            "R2:bucket",
+            &Observation::Waiting {
+                files: 1,
+                bytes: 1,
+                cache_path: None,
+            },
+            "s1",
+            now,
+        );
+        l.observe("R2:", &Observation::Drained { cache_path: None }, "s1", now);
+        assert!(l.due_checks(now).is_empty());
+        assert!(
+            l.due_checks(now + 3_600).is_empty(),
+            "later the same session"
+        );
     }
 
     #[test]
@@ -476,7 +513,7 @@ mod tests {
             "s1",
             1,
         );
-        l.orphan("R2");
+        l.orphan("R2", Some("/c/vfs/R2".into()));
         // Both R2 entries: the Waiting one and the unchecked bare "R2:" (it may hold files too).
         assert_eq!(l.orphaned("R2").len(), 2);
         l.begin_session("s2", &[("Internxt".into(), "Internxt:".into())]);

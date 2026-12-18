@@ -489,6 +489,10 @@ fn config_page(
 
     let gname = adw::PreferencesGroup::builder().title("New remote").build();
     let name_row = adw::EntryRow::builder().title("Name").build();
+    // Audit aid (debug builds only): prefill the name.
+    if let Some(n) = crate::aid("ESP_AUDIT_NAME") {
+        name_row.set_text(&n);
+    }
     gname.add(&name_row);
     warn_unsent_under_name(&gname, &name_row);
     prefs.add(&gname);

@@ -512,13 +512,14 @@ fn ask_finish_first(ui: &Rc<Ui>, name: &str, files: usize, bytes: i64, mounted: 
     let dialog = adw::AlertDialog::new(
         Some(&format!("{name} still has uploads to finish")),
         Some(&format!(
-            "{} have not finished uploading to {name}. Removing {name} now would throw them away.\n\n\
+            "{} {} not finished uploading to {name}. Removing {name} now would throw them away.\n\n\
              Oortery can finish them first, without opening the folder. You can keep using the app.",
-            waiting_line(files, bytes)
+            waiting_line(files, bytes),
+            if files == 1 { "has" } else { "have" }
         )),
     );
     dialog.add_response("cancel", "Cancel");
-    dialog.add_response("finish", "Finish uploading first");
+    dialog.add_response("finish", "Finish Uploading First");
     dialog.set_response_appearance("finish", adw::ResponseAppearance::Suggested);
     dialog.set_default_response(Some("finish"));
     dialog.set_close_response("cancel");
@@ -605,8 +606,9 @@ fn ask_unknown_remove(ui: &Rc<Ui>, name: &str, why: &str, mounted: bool) {
     let mut body = format!("Oortery could not check {name} for unsent uploads: {why}");
     if last.0 > 0 {
         body.push_str(&format!(
-            "\n\nLast time it was checked, {} were waiting.",
-            waiting_line(last.0, last.1)
+            "\n\nLast time it was checked, {} {} waiting.",
+            waiting_line(last.0, last.1),
+            if last.0 == 1 { "was" } else { "were" }
         ));
     }
     body.push_str(
@@ -656,8 +658,20 @@ fn remove_leaving_unsent(ui: &Rc<Ui>, name: &str, mounted: bool) {
                 None => return,
             }
         }
+        // Where the unsent files stay: rclone's VFS cache for this remote, under the root rclone
+        // reports (config/paths), so Diagnostics can say where they are.
+        let port = ui.rcd.borrow().as_ref().map(|r| r.port());
+        let n = name.clone();
+        let cache = match port {
+            Some(port) => on_worker(move || {
+                esp_core::engine::cache_dir_at(port).map(|root| format!("{root}/vfs/{n}"))
+            })
+            .await
+            .flatten(),
+            None => None,
+        };
         let _ = esp_core::ledger::update(|l| {
-            l.orphan(&name);
+            l.orphan(&name, cache);
             true
         });
         esp_core::diag::info(format!(
@@ -782,6 +796,16 @@ fn wait_then_unmount(ui: &Rc<Ui>, name: &str) {
             ui.toast(&format!("{name} stays connected"));
         });
     }
+    // Closing the toast stops the wait too: nothing then shows that a disconnect is pending.
+    let done = Rc::new(std::cell::Cell::new(false));
+    {
+        let (stop, done, name, ui) = (stop.clone(), done.clone(), name.to_string(), ui.clone());
+        toast.connect_dismissed(move |_| {
+            if !done.get() && !stop.replace(true) {
+                ui.toast(&format!("{name} stays connected"));
+            }
+        });
+    }
     ui.toasts.add_toast(toast.clone());
     crate::quit::watch(ui);
     let (ui, name) = (ui.clone(), name.to_string());
@@ -796,10 +820,19 @@ fn wait_then_unmount(ui: &Rc<Ui>, name: &str) {
             let state = on_worker(move || mount_pending(port, &p)).await;
             match state {
                 Some(Pending::Clear) => break,
-                Some(Pending::Waiting { .. }) => unknown_since = None,
+                Some(Pending::Waiting { files, bytes, .. }) => {
+                    unknown_since = None;
+                    if files > 0 {
+                        toast.set_title(&format!(
+                            "Waiting for {} to finish uploading to {name}",
+                            waiting_line(files, bytes)
+                        ));
+                    }
+                }
                 Some(other @ Pending::Unknown { .. }) => {
                     let since = *unknown_since.get_or_insert_with(std::time::Instant::now);
                     if since.elapsed() >= std::time::Duration::from_secs(30) {
+                        done.set(true);
                         toast.dismiss();
                         ask_unmount(&ui, &name, &other);
                         return;
@@ -808,6 +841,7 @@ fn wait_then_unmount(ui: &Rc<Ui>, name: &str) {
                 None => return,
             }
         }
+        done.set(true);
         toast.dismiss();
         do_unmount(&ui, &name);
     });
@@ -883,32 +917,37 @@ pub fn start_background_checks(ui: &Rc<Ui>) {
                     return;
                 }
             }
-            let busy: Vec<String> = esp_core::list_mounts(port)
+            // A mount is named by its folder (Oortery mounts each remote at a folder named after it;
+            // rclone reports an alias remote's mount by its target path, not its name).
+            let mut busy: std::collections::HashSet<String> = esp_core::list_mounts(port)
                 .unwrap_or_default()
                 .into_iter()
-                .map(|m| m.fs)
+                .flat_map(|m| {
+                    [
+                        esp_core::ledger::name_of(&m.fs).to_string(),
+                        esp_core::pending::mount_name(&m.mount_point),
+                    ]
+                })
                 .chain(
                     esp_core::pending::list_serves(port)
                         .unwrap_or_default()
                         .into_iter()
-                        .map(|(_, fs)| fs),
+                        .map(|(_, fs)| esp_core::ledger::name_of(&fs).to_string()),
                 )
-                .map(|fs| esp_core::ledger::name_of(&fs).to_string())
                 .collect();
-            let mut seen = std::collections::HashSet::new();
             for fs in due {
                 let name = esp_core::ledger::name_of(&fs).to_string();
-                if busy.contains(&name) || !seen.insert(fs.clone()) {
+                if busy.contains(&name) {
                     continue;
                 }
                 let c = esp_core::pending::serve_check(port, &fs, true);
                 esp_core::session::record_serve_check(&fs, &c);
-                let waiting = !c.pending.is_clear();
-                let _ = tx.send_blocking((fs, c.pending));
-                // Never open an overlapping VFS of the same remote while one is still uploading.
-                if waiting {
-                    break;
+                // Never open an overlapping VFS of the same remote while one is still uploading; other
+                // remotes are checked as usual. An Unknown answer holds nothing back.
+                if c.serve_id.is_some() {
+                    busy.insert(name);
                 }
+                let _ = tx.send_blocking((fs, c.pending));
             }
         });
         while let Ok((fs, pending)) = rx.recv().await {
@@ -927,6 +966,35 @@ pub fn start_background_checks(ui: &Rc<Ui>) {
         }
         esp_core::diag::set_engine_lines(esp_core::session::engine_lines());
     });
+}
+
+/// Audit aid (debug builds only): ESP_AUDIT_ACTIONS="mount:Name:5,unmount:Name:30,remove:Name:60"
+/// runs the same functions the Mount, Unmount and Remove buttons run, after the given seconds.
+pub fn audit_actions(ui: &Rc<Ui>) {
+    let Some(spec) = crate::aid("ESP_AUDIT_ACTIONS") else {
+        return;
+    };
+    for item in spec.split(',') {
+        let mut p = item.splitn(3, ':');
+        let (Some(act), Some(name), Some(secs)) = (
+            p.next(),
+            p.next(),
+            p.next().and_then(|s| s.parse::<u32>().ok()),
+        ) else {
+            continue;
+        };
+        let (ui, act, name) = (ui.clone(), act.to_string(), name.to_string());
+        glib::timeout_add_seconds_local_once(secs, move || {
+            esp_core::diag::info(format!("audit aid: {act} {name}"));
+            match act.as_str() {
+                "mount" => mount(&ui, &name),
+                "unmount" => unmount(&ui, &name),
+                "remove" => remove_now(&ui, &name),
+                "confirm-remove" => confirm_remove_remote(&ui, &name),
+                _ => {}
+            }
+        });
+    }
 }
 
 #[cfg(test)]

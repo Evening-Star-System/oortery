@@ -584,7 +584,13 @@ pub fn serve_check(port: u16, fs: &str, keep_if_waiting: bool) -> ServeCheck {
     // Already open (mounted, or a serve still finishing): ask that VFS. rclone's lookup (vfs/rc.go
     // getVFS) says "no VFS found" when none is open, and "more than one VFS active" when two VFSes share
     // the name: never open a third on the same cache then.
-    match ask_vfs(port, fs) {
+    // When rclone lists no VFS at all there is nothing to ask (and no "no VFS found" line in its log).
+    let none_open = list_vfses(port).is_ok_and(|v| v.is_empty());
+    match if none_open {
+        Err(anyhow::anyhow!("no VFS found"))
+    } else {
+        ask_vfs(port, fs)
+    } {
         Ok((queue, stats)) => {
             let cache_path = stats.disk.as_ref().and_then(|d| d.path.clone());
             return ServeCheck {
@@ -721,6 +727,68 @@ pub fn stop_serve(port: u16, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// rclone's vfs/stats with the cache on: CacheMode as rclone sends it (a number) and diskCache.
+    fn stats(mode: serde_json::Value, disk: Option<(i64, i64, i64)>) -> VfsStats {
+        let mut v = serde_json::json!({ "opt": { "CacheMode": mode } });
+        if let Some((q, p, e)) = disk {
+            v["diskCache"] = serde_json::json!({
+                "path": "/c/vfs/x", "pathMeta": "/c/vfsMeta/x", "files": 3,
+                "uploadsQueued": q, "uploadsInProgress": p, "erroredFiles": e,
+            });
+        }
+        parse_stats(&v)
+    }
+
+    #[test]
+    fn clear_only_with_the_cache_on_reported_and_every_counter_zero() {
+        // Cache on, diskCache present, all zero, nothing queued or open: Clear.
+        let ok = stats(3.into(), Some((0, 0, 0)));
+        assert_eq!(ok.cache_mode, 3);
+        assert_eq!(ok.disk.as_ref().unwrap().path.as_deref(), Some("/c/vfs/x"));
+        assert_eq!(judge(&[], &ok, 0, true), Pending::Clear);
+        // Names work as well as numbers.
+        assert_eq!(stats("writes".into(), Some((0, 0, 0))).cache_mode, 2);
+        // Any counter above zero: Waiting, never Clear.
+        for d in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
+            let p = judge(&[], &stats(3.into(), Some(d)), 0, true);
+            assert!(matches!(p, Pending::Waiting { .. }), "{d:?}: {p:?}");
+        }
+        let waiting = judge(
+            &[QueuedFile {
+                name: "a".into(),
+                size: 7,
+                uploading: true,
+                tries: 1,
+            }],
+            &ok,
+            0,
+            true,
+        );
+        assert_eq!(
+            waiting,
+            Pending::Waiting {
+                files: 1,
+                bytes: 7,
+                writers: 0,
+                uploading: 1,
+                errored: 0
+            }
+        );
+        assert!(!judge(&[], &ok, 1, true).is_clear(), "an open writer");
+        // Cache on but no diskCache block: Unknown.
+        assert!(matches!(
+            judge(&[], &stats(3.into(), None), 0, true),
+            Pending::Unknown { .. }
+        ));
+        // Cache off: Unknown for a serve-check (it exists to reload the cache), judged by writers for
+        // a live cache-off mount. A missing CacheMode counts as off.
+        let off = stats(0.into(), None);
+        assert!(matches!(judge(&[], &off, 0, true), Pending::Unknown { .. }));
+        assert_eq!(judge(&[], &off, 0, false), Pending::Clear);
+        assert!(!judge(&[], &off, 2, false).is_clear());
+        assert_eq!(parse_stats(&serde_json::json!({})).cache_mode, 0);
+    }
 
     fn human(b: i64) -> String {
         format!("{b} B")

@@ -53,7 +53,7 @@ pub fn record_checks(checks: &[MountCheck]) {
         let mut changed = false;
         for c in checks {
             let fs = match c {
-                MountCheck::Known(s) => s.fs.clone(),
+                MountCheck::Known(s) => ledger_key(s),
                 MountCheck::Unknown { mount_point, .. } => match serve_fs(mount_point) {
                     Some(fs) => fs.to_string(),
                     None => continue,
@@ -64,6 +64,17 @@ pub fn record_checks(checks: &[MountCheck]) {
         }
         changed
     });
+}
+
+/// The ledger key for a mount: the fs Oortery mounted it with. rclone reports an alias remote's mount
+/// by its resolved target (`mount/listmounts`), which is not the remote's name; Oortery mounts every
+/// remote at a folder named after it, so the name comes from the mount point then.
+pub fn ledger_key(s: &pending::MountState) -> String {
+    if ledger::name_of(&s.fs) == s.name {
+        s.fs.clone()
+    } else {
+        fs_for(&s.name)
+    }
 }
 
 /// Record one serve-check answer.
@@ -189,11 +200,20 @@ pub fn close(port: u16) -> CloseReport {
                 .held_by
                 .push("a file was still being written at quit".into());
         }
-        report
-            .held_by
-            .extend(blockers.into_iter().map(|(fs, why)| format!("{fs}: {why}")));
+        report.held_by.extend(
+            blockers
+                .into_iter()
+                .map(|(fs, why)| format!("{}: {why}", shown(&fs))),
+        );
     }
     report
+}
+
+/// How a ledger key reads to a person: the bare remote name for `name:`, the fs otherwise.
+fn shown(fs: &str) -> &str {
+    fs.strip_suffix(':')
+        .filter(|n| !n.contains(':'))
+        .unwrap_or(fs)
 }
 
 /// Record an orderly exit (after the engine stopped). Never called on a crash.
@@ -224,7 +244,10 @@ pub fn engine_lines() -> Vec<String> {
                 lines.push(
                     "It moves to Oortery's own folder once nothing is waiting. Waiting on:".into(),
                 );
-                lines.extend(held.into_iter().map(|(fs, why)| format!("  {fs}: {why}")));
+                lines.extend(
+                    held.into_iter()
+                        .map(|(fs, why)| format!("  {}: {why}", shown(&fs))),
+                );
             }
         }
     }
@@ -234,6 +257,23 @@ pub fn engine_lines() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_alias_mount_is_recorded_under_its_remote_name() {
+        let alias = pending::MountState {
+            mount_point: "/home/x/Oortery/Cloud".into(),
+            fs: "/srv/target".into(),
+            name: "Cloud".into(),
+            queued: vec![],
+            writers: 0,
+        };
+        assert!(ledger_key(&alias).starts_with("Cloud:"));
+        let plain = pending::MountState {
+            fs: "Cloud:films".into(),
+            ..alias
+        };
+        assert_eq!(ledger_key(&plain), "Cloud:films");
+    }
 
     #[test]
     fn serve_points_round_trip_and_checks_become_observations() {

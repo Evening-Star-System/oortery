@@ -1103,6 +1103,7 @@ fn build_ui(app: &adw::Application) {
 
     mounts::auto_remount(&ui);
     mounts::start_background_checks(&ui);
+    mounts::audit_actions(&ui);
 
     // Headless aid: auto-open the add-remote dialog for screenshots.
     if aid("ESP_DIALOG").is_some() {

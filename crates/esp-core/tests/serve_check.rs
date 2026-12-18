@@ -14,6 +14,37 @@ fn new_enough() -> bool {
     esp_core::rclonelog::installed_version().is_some_and(|v| v >= (1, 76, 0))
 }
 
+/// What exists under the person's real Oortery and rclone folders (path and modification time), so
+/// the test can prove it left them alone.
+fn snapshot(home: &Path) -> Vec<(PathBuf, Option<std::time::SystemTime>)> {
+    fn walk(p: &Path, out: &mut Vec<(PathBuf, Option<std::time::SystemTime>)>) {
+        let meta = std::fs::symlink_metadata(p).ok();
+        out.push((
+            p.to_path_buf(),
+            meta.as_ref().and_then(|m| m.modified().ok()),
+        ));
+        if meta.is_some_and(|m| m.is_dir()) {
+            if let Ok(rd) = std::fs::read_dir(p) {
+                let mut kids: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                kids.sort();
+                for k in kids {
+                    walk(&k, out);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for rel in [
+        ".local/share/oortery/rclone-cache",
+        ".local/share/oortery/cache-root.json",
+        ".local/share/oortery/uploads.json",
+        ".local/state/oortery/logs",
+    ] {
+        walk(&home.join(rel), &mut out);
+    }
+    out
+}
+
 fn sha256(p: &Path) -> String {
     let out = Command::new("sha256sum")
         .arg(p)
@@ -89,6 +120,12 @@ fn a_waiting_upload_left_by_a_killed_daemon_is_found_and_finished_without_a_moun
     std::env::set_var("RCLONE_CACHE_DIR", &cache);
     std::env::set_var("XDG_RUNTIME_DIR", &run);
     std::fs::create_dir_all(&run).unwrap();
+    // Everything Oortery writes goes under the test folder; the real ones must not change.
+    let real_home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+    let real_before = snapshot(&real_home);
+    std::env::set_var("XDG_DATA_HOME", base.join("data"));
+    std::env::set_var("XDG_CONFIG_HOME", base.join("config"));
+    std::env::set_var("XDG_STATE_HOME", base.join("state"));
 
     // 3 MB of data, left waiting in the cache by a daemon that is then SIGKILLed.
     let src = base.join("movie.bin");
@@ -189,8 +226,6 @@ fn a_waiting_upload_left_by_a_killed_daemon_is_found_and_finished_without_a_moun
     );
 
     // The clean-quit decision (T3). The ledger starts with both remotes Unchecked.
-    std::env::set_var("XDG_DATA_HOME", base.join("data"));
-    std::env::set_var("XDG_CONFIG_HOME", base.join("config"));
     esp_core::session::start(&["tgt".to_string(), "broken".to_string()]).unwrap();
     let tgt = esp_core::session::fs_for("tgt");
     let c = serve_check(port, &tgt, false);
@@ -235,6 +270,20 @@ fn a_waiting_upload_left_by_a_killed_daemon_is_found_and_finished_without_a_moun
         Some(root.to_string_lossy().as_ref())
     );
     esp_core::session::end();
+    // The next engine logs where Oortery keeps its logs, which is under the test folder too.
+    let logged = Rcd::start_with(&esp_core::RcdOpts {
+        cache_dir: esp_core::cachedir::root_for_this_session(),
+        log_dir: esp_core::rclonelog::log_dir(),
+        ..Default::default()
+    })
+    .expect("rcd with logs");
+    assert!(esp_core::rclonelog::log_dir().unwrap().starts_with(&base));
+    drop(logged);
     drop(next);
+    assert_eq!(
+        snapshot(&real_home),
+        real_before,
+        "nothing under the real home's Oortery folders was created or changed"
+    );
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -176,11 +176,7 @@ impl Rcd {
 
     /// The VFS cache root rclone says it is using (rc `config/paths`).
     pub fn reported_cache_dir(&self) -> Option<String> {
-        self.rc("config/paths", serde_json::json!({}))
-            .ok()?
-            .get("cache")?
-            .as_str()
-            .map(str::to_string)
+        cache_dir_at(self.port)
     }
 
     /// The daemon's process id, while it runs.
@@ -648,6 +644,20 @@ pub fn stop_group(port: u16, group: &str) -> Result<()> {
 /// The mounts the daemon serves, used to map a live mount point back to its `fs`. This is the
 /// daemon's registry, which can lag reality (see `is_mounted`); for "is it actually mounted" use
 /// `is_mounted` / `mounted_among`, not this.
+/// The cache root the daemon on `port` says it is using (rc `config/paths`), from any thread.
+pub fn cache_dir_at(port: u16) -> Option<String> {
+    rc_at_timeout(
+        port,
+        "config/paths",
+        serde_json::json!({}),
+        std::time::Duration::from_secs(10),
+    )
+    .ok()?
+    .get("cache")?
+    .as_str()
+    .map(str::to_string)
+}
+
 pub fn list_mounts(port: u16) -> Result<Vec<Mount>> {
     let reply = rc_at(port, "mount/listmounts", serde_json::json!({}))?;
     let arr = reply

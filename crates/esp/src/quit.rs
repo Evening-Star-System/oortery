@@ -247,8 +247,18 @@ pub fn notice_resumed(ui: &Rc<Ui>, name: &str, resumed: usize) {
     if resumed == 0 {
         return;
     }
+    // Once per remote per session: a serve-check that found them and the mount that then shares its
+    // VFS report the same uploads.
+    thread_local! {
+        static NOTICED: std::cell::RefCell<std::collections::HashSet<String>> =
+            Default::default();
+    }
+    if !NOTICED.with(|n| n.borrow_mut().insert(name.to_string())) {
+        watch(ui);
+        return;
+    }
     let msg = format!(
-        "Resuming {resumed} upload{} to {name} that did not finish last time",
+        "Finishing {resumed} upload{} to {name} that did not finish last time",
         if resumed == 1 { "" } else { "s" }
     );
     if ui.window.is_visible() {
