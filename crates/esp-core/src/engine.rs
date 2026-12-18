@@ -98,9 +98,27 @@ fn terminate(child: &mut Child, grace: Duration) {
     let _ = child.wait();
 }
 
+/// How to start the daemon. `Default` is rclone's own defaults (its cache dir, no log file), which is
+/// what tests rely on: they isolate rclone through `RCLONE_CACHE_DIR` / `RCLONE_CONFIG`, and an explicit
+/// `--cache-dir` would override that.
+#[derive(Clone, Debug, Default)]
+pub struct RcdOpts {
+    /// `--cache-dir`: the VFS cache root. None keeps rclone's default (or `RCLONE_CACHE_DIR`).
+    pub cache_dir: Option<PathBuf>,
+    /// Directory for rclone's own log file and the stderr capture. None: no log file, stderr dropped.
+    pub log_dir: Option<PathBuf>,
+    /// Further rclone flags, appended as given (tests; advanced use).
+    pub extra_args: Vec<String>,
+}
+
 impl Rcd {
-    /// Start a daemon on a free loopback port and wait until it answers.
+    /// Start a daemon with rclone's defaults on a free loopback port and wait until it answers.
     pub fn start() -> Result<Rcd> {
+        Rcd::start_with(&RcdOpts::default())
+    }
+
+    /// Start a daemon with `opts` on a free loopback port and wait until it answers.
+    pub fn start_with(opts: &RcdOpts) -> Result<Rcd> {
         let port = free_loopback_port().context("finding a free loopback port for rcd")?;
         let addr = format!("127.0.0.1:{port}");
         let mut cmd = Command::new("rclone");
@@ -109,6 +127,20 @@ impl Rcd {
             .env("RCLONE_RC_PASS", rc_secret())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if let Some(dir) = &opts.cache_dir {
+            cmd.arg("--cache-dir").arg(dir);
+        }
+        let mut stderr_path = None;
+        if let Some(dir) = &opts.log_dir {
+            let version = crate::rclonelog::installed_version();
+            let path = crate::rclonelog::prepare(dir, version)
+                .with_context(|| format!("preparing the log folder {}", dir.display()))?;
+            let file = std::fs::File::create(&path)
+                .with_context(|| format!("creating {}", path.display()))?;
+            cmd.args(crate::rclonelog::log_args(dir, version))
+                .stderr(Stdio::from(file));
+            stderr_path = Some(path);
+        }
         // Drop is our graceful shutdown, but it does not run if the app dies by signal or
         // crash. On Linux, ask the kernel to send the daemon SIGTERM when its parent (this
         // app) exits, so no orphaned rcd can linger.
@@ -122,13 +154,23 @@ impl Rcd {
                 Ok(())
             });
         }
+        cmd.args(&opts.extra_args);
         let child = cmd.spawn().context("failed to spawn `rclone rcd`")?;
         let rcd = Rcd {
             port,
             child: std::cell::RefCell::new(Some(child)),
         };
-        rcd.await_ready()
-            .context("rcd did not become ready in time")?;
+        if let Err(e) = rcd.await_ready() {
+            // Say what rclone said: an unknown flag or a bad config shows up only on its stderr.
+            let said = stderr_path
+                .as_deref()
+                .map(|p| crate::rclonelog::stderr_head(p, 5))
+                .unwrap_or_default();
+            if said.trim().is_empty() {
+                return Err(e.context("rcd did not become ready in time"));
+            }
+            return Err(e.context(format!("rcd did not start: {said}")));
+        }
         Ok(rcd)
     }
 
@@ -148,6 +190,12 @@ impl Rcd {
         loop {
             if self.rc("rc/noop", serde_json::json!({})).is_ok() {
                 return Ok(());
+            }
+            // rclone refused to start (bad flag, bad config): no point waiting out the deadline.
+            if let Some(child) = self.child.borrow_mut().as_mut() {
+                if let Ok(Some(status)) = child.try_wait() {
+                    bail!("rclone rcd exited at start ({status})");
+                }
             }
             if Instant::now() > deadline {
                 bail!("timed out waiting for rcd on port {}", self.port);
@@ -1239,6 +1287,65 @@ mod tests {
             dst.join("hello.txt").exists(),
             "file did not copy to destination"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // T4: a daemon started with a log dir writes rclone's own log there; a start that rclone refuses
+    // reports rclone's own words (from the stderr capture), and the previous capture is kept.
+    #[test]
+    fn rcd_logs_to_the_given_dir_and_reports_rclone_start_errors() {
+        if crate::rclone_path().is_none() {
+            eprintln!("rclone not installed; skipping");
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("esp-rcdlog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let logs = base.join("logs");
+        let opts = RcdOpts {
+            cache_dir: Some(base.join("cache")),
+            log_dir: Some(logs.clone()),
+            extra_args: Vec::new(),
+        };
+        let rcd = Rcd::start_with(&opts).expect("rcd with a log dir starts");
+        // A mount of a remote that does not exist makes rclone log an error line.
+        let _ = mount(
+            rcd.port(),
+            "no-such-remote-oortery:",
+            base.join("mnt").to_string_lossy().as_ref(),
+        );
+        let paths = rc_at(rcd.port(), "config/paths", serde_json::json!({})).unwrap();
+        assert_eq!(
+            paths["cache"].as_str(),
+            Some(base.join("cache").to_string_lossy().as_ref()),
+            "rclone reports the cache dir it was given"
+        );
+        drop(rcd);
+        std::thread::sleep(Duration::from_millis(300));
+        let log = std::fs::read_to_string(logs.join("rclone.log")).unwrap_or_default();
+        assert!(
+            log.contains("no-such-remote-oortery"),
+            "rclone's log names the failing remote: {log}"
+        );
+
+        // An unknown flag: rclone refuses to start and says why on stderr.
+        let bad = base.join("badlogs");
+        let refused = RcdOpts {
+            cache_dir: None,
+            log_dir: Some(bad.clone()),
+            extra_args: vec!["--no-such-flag-oortery".into()],
+        };
+        let err = match Rcd::start_with(&refused) {
+            Ok(_) => panic!("rcd must not start with an unknown flag"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("rcd did not start"), "{err}");
+        assert!(
+            err.contains("no-such-flag-oortery"),
+            "the message carries rclone's own words: {err}"
+        );
+        // A second start keeps the first capture as rclone.stderr.1.
+        let _ = Rcd::start_with(&refused);
+        assert!(bad.join("rclone.stderr.1").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -27,6 +27,7 @@ pub mod pending;
 pub mod portable;
 pub mod preflight;
 pub mod presets;
+pub mod rclonelog;
 pub mod roots;
 pub mod runlog;
 pub mod secret;
@@ -47,7 +48,7 @@ pub use dashboard::{ago, summary, Health, Summary};
 pub use engine::{
     activity, clear_orphaned_mounts, is_mounted, list_dirs, list_mounts, mount, mounted_among,
     rc_at, refresh_vfs, set_transfer_rate, stop_group, try_activity, unmount, Activity, DirEntry,
-    Direction, JobStats, JobStatus, Mount, Rcd, Transfer,
+    Direction, JobStats, JobStatus, Mount, Rcd, RcdOpts, Transfer,
 };
 pub use heal::heal_retired_settings;
 pub use jobs::{

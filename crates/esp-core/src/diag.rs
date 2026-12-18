@@ -131,6 +131,39 @@ pub fn export_text() -> String {
         .join("\n")
 }
 
+/// Everything a person may choose to share: Oortery's own log, then the engine's state lines (see
+/// `set_engine_lines`) and the redacted tail of rclone's own log.
+pub fn export_full() -> String {
+    let own = export_text();
+    let own = if own.is_empty() {
+        "No diagnostics recorded yet.".to_string()
+    } else {
+        own
+    };
+    let engine = ENGINE_LINES
+        .lock()
+        .map(|l| l.join("\n"))
+        .unwrap_or_default();
+    let mut out = own;
+    if !engine.is_empty() {
+        out.push_str("\n\n--- engine ---\n");
+        out.push_str(&engine);
+    }
+    out.push_str("\n\n");
+    out.push_str(&crate::rclonelog::diagnostics_section());
+    out
+}
+
+/// State lines about the engine (upload cache root, what blocks a switch) shown in `export_full`.
+static ENGINE_LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Replace the engine state lines shown in the diagnostics export.
+pub fn set_engine_lines(lines: Vec<String>) {
+    if let Ok(mut l) = ENGINE_LINES.lock() {
+        *l = lines;
+    }
+}
+
 /// Format a Unix time as `HH:MM:SS` (UTC), enough to order a session's events without a date crate.
 fn fmt_time(t: i64) -> String {
     let s = t.rem_euclid(86_400);
@@ -207,6 +240,33 @@ mod tests {
         assert!(last.len() < MAX_MSG * 3 && last.ends_with("[...truncated]"));
 
         std::env::remove_var("XDG_CONFIG_HOME");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // T12: the shareable export carries the rclone log section: a plain note with no log, and a
+    // redacted tail once rclone has written one.
+    #[test]
+    fn export_full_includes_the_redacted_rclone_log() {
+        let _g = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("esp-diag-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::set_var("XDG_STATE_HOME", &dir);
+        let none = export_full();
+        assert!(none.contains("--- rclone log"), "{none}");
+        assert!(none.contains("No rclone log yet"), "{none}");
+        let logs = dir.join("oortery").join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(
+            logs.join("rclone.log"),
+            "INFO  : movie.bin: Copied (new)\nERROR : rc: with parameters map[pass:hunter2]\n",
+        )
+        .unwrap();
+        let some = export_full();
+        assert!(some.contains("Copied (new)"), "{some}");
+        assert!(!some.contains("hunter2"), "{some}");
+        std::env::remove_var("XDG_STATE_HOME");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -30,19 +30,15 @@ pub fn present(ui: &Rc<Ui>) {
 
     let note = gtk::Label::new(Some(
         "This log stays on your computer and is never sent automatically. It can contain file and \
-         remote names and paths, but never passwords. Copy or save it and share it only if you want help.",
+         remote names and paths, but never passwords (rclone's own log is included with secrets removed). Copy or save it and share it only if you want help.",
     ));
     note.set_wrap(true);
     note.set_xalign(0.0);
     note.add_css_class("dim");
     body.append(&note);
 
-    let text = esp_core::diag::export_text();
-    let shown = if text.is_empty() {
-        "No diagnostics recorded yet.".to_string()
-    } else {
-        text.clone()
-    };
+    let text = esp_core::diag::export_full();
+    let shown = text.clone();
     let view = gtk::TextView::new();
     view.set_editable(false);
     view.set_cursor_visible(false);
