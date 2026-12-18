@@ -174,6 +174,15 @@ impl Rcd {
         Ok(rcd)
     }
 
+    /// The VFS cache root rclone says it is using (rc `config/paths`).
+    pub fn reported_cache_dir(&self) -> Option<String> {
+        self.rc("config/paths", serde_json::json!({}))
+            .ok()?
+            .get("cache")?
+            .as_str()
+            .map(str::to_string)
+    }
+
     /// The daemon's process id, while it runs.
     pub fn pid(&self) -> Option<u32> {
         self.child.borrow().as_ref().map(|c| c.id())
@@ -572,20 +581,30 @@ pub(crate) fn lazy_unmount(mount_point: &str) -> bool {
     false
 }
 
+/// How an unmount ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unmounted {
+    /// rclone unmounted it (its VFS flushed and shut down).
+    Clean,
+    /// Something held it open, so it was detached lazily: it disappears once the last handle closes,
+    /// and a file still open there may finish writing into a VFS that no longer uploads it.
+    Detached,
+}
+
 /// Unmount whatever is at `mount_point`. A clean unmount is tried first (it flushes rclone's VFS),
 /// but it fails with "Device or resource busy" when something holds the mount open (a file manager
 /// viewing it, a terminal cd'd into it). In that case fall back to a lazy detach, which always
 /// succeeds and completes when the last handle closes, so Unmount is never stuck.
-pub fn unmount(port: u16, mount_point: &str) -> Result<()> {
+pub fn unmount(port: u16, mount_point: &str) -> Result<Unmounted> {
     match rc_at(
         port,
         "mount/unmount",
         serde_json::json!({ "mountPoint": mount_point }),
     ) {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(Unmounted::Clean),
         Err(clean_err) => {
             if lazy_unmount(mount_point) {
-                Ok(())
+                Ok(Unmounted::Detached)
             } else {
                 Err(clean_err)
             }

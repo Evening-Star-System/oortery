@@ -161,6 +161,19 @@ fn a_waiting_upload_left_by_a_killed_daemon_is_found_and_finished_without_a_moun
         "no server left running"
     );
 
+    // Free the drained cache the rclone way: rclone's cleaner evicts the uploaded copy; nothing is left
+    // running. (The copy lives under the cache root rclone reported; it must be gone afterwards.)
+    let reported = check.cache_path.clone().unwrap();
+    let before = std::fs::read_dir(&reported).map(|d| d.count()).unwrap_or(0);
+    assert!(
+        before > 0,
+        "the uploaded file is still cached before eviction"
+    );
+    esp_core::pending::evict_cache(port, "tgt:films").expect("evict");
+    let after = std::fs::read_dir(&reported).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(after, 0, "rclone evicted the clean copy");
+    assert!(list_serves(port).unwrap().is_empty());
+
     // A remote rclone cannot open, and one that does not exist: Unknown with rclone's words, never Clear.
     match serve_check(port, "broken:", true).pending {
         Pending::Unknown { why } => assert!(!why.is_empty()),

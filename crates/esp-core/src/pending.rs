@@ -649,6 +649,64 @@ pub fn serve_check(port: u16, fs: &str, keep_if_waiting: bool) -> ServeCheck {
     }
 }
 
+/// Free a remote's cache the way rclone frees caches: a short-lived serve of `fs` with the remote's own
+/// tuning but a one-second CacheMaxAge and poll interval, so rclone's cleaner evicts everything it may
+/// (RemoveNotInUse never evicts unsent or open files). Waits until vfs/stats reports no files or 30 s,
+/// then re-reads the upload counters (all must be zero) and stops the server. Call only when no other
+/// VFS for this remote is open. Oortery removes no cache files itself.
+pub fn evict_cache(port: u16, fs: &str) -> Result<()> {
+    let (mut vfs_opt, cache_on) = vfs_opt_for(port, fs)?;
+    if !cache_on {
+        return Ok(());
+    }
+    if let Some(o) = vfs_opt.as_object_mut() {
+        o.insert("CacheMaxAge".into(), "1s".into());
+        o.insert("CachePollInterval".into(), "1s".into());
+    }
+    let dir = crate::cachedir::run_dir()?;
+    let sock = crate::cachedir::socket_path(&dir).ok_or_else(|| {
+        anyhow::anyhow!(
+            "the folder {} has too long a path for a socket",
+            dir.display()
+        )
+    })?;
+    let v = rc_at_timeout(
+        port,
+        "serve/start",
+        serde_json::json!({
+            "type": "http",
+            "fs": fs,
+            "addr": format!("unix://{}", sock.display()),
+            "vfsOpt": vfs_opt,
+        }),
+        SERVE_START_TIMEOUT,
+    )?;
+    let id = v
+        .get("id")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| anyhow::anyhow!("rclone did not say which server it started"))?
+        .to_string();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let outcome = loop {
+        match ask_vfs(port, fs) {
+            Ok((queue, stats)) => {
+                let d = stats.disk.clone().unwrap_or_default();
+                let busy = !queue.is_empty() || d.queued > 0 || d.in_progress > 0 || d.errored > 0;
+                if busy {
+                    break Err(anyhow::anyhow!("uploads appeared while freeing the cache"));
+                }
+                if d.files == 0 || std::time::Instant::now() > deadline {
+                    break Ok(());
+                }
+            }
+            Err(e) => break Err(e),
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    let _ = stop_serve(port, &id);
+    outcome
+}
+
 /// Stop a server started by `serve_check` (rclone's `serve/stop`).
 pub fn stop_serve(port: u16, id: &str) -> Result<()> {
     rc_at_timeout(

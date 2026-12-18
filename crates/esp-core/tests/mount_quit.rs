@@ -173,6 +173,36 @@ fn uploads_are_seen_drained_and_the_daemon_stops_clean() {
     esp_core::set_transfer_rate(port, "off").unwrap();
     wait_idle(port, 60);
 
+    // T7: an idle unmount is Clean; with a process inside it is only Detached, and the point leaves
+    // the kernel table once that process exits.
+    assert_eq!(
+        esp_core::unmount(port, &point).unwrap(),
+        esp_core::Unmounted::Clean
+    );
+    assert!(!in_kernel_mounts(&mnt));
+    esp_core::mount(port, "cloud:", &point).unwrap();
+    let mut inside = std::process::Command::new("sleep")
+        .arg("30")
+        .current_dir(&mnt)
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        esp_core::unmount(port, &point).unwrap(),
+        esp_core::Unmounted::Detached
+    );
+    let _ = inside.kill();
+    let _ = inside.wait();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while in_kernel_mounts(&mnt) {
+        assert!(Instant::now() < deadline, "detached mount never left");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // rclone may still list the failed unmount while it shuts the VFS down; give it a moment, then
+    // mount again for step 4.
+    std::thread::sleep(Duration::from_secs(2));
+    esp_core::mount(port, "cloud:", &point).unwrap();
+
     // 4. Stop the daemon while a process sits inside the mount (an open Files window): rclone cannot
     //    unmount a busy mount, so the stopper must detach the leftover. Drop must not block.
     let mut busy = std::process::Command::new("sleep")
