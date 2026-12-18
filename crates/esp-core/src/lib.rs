@@ -33,6 +33,7 @@ pub mod rclonelog;
 pub mod roots;
 pub mod runlog;
 pub mod secret;
+pub mod session;
 pub mod settings;
 pub mod smart;
 pub mod sovereignty;

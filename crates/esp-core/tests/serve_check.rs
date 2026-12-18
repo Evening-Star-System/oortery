@@ -175,6 +175,53 @@ fn a_waiting_upload_left_by_a_killed_daemon_is_found_and_finished_without_a_moun
         "failed checks leave no server"
     );
 
+    // The clean-quit decision (T3). The ledger starts with both remotes Unchecked.
+    std::env::set_var("XDG_DATA_HOME", base.join("data"));
+    std::env::set_var("XDG_CONFIG_HOME", base.join("config"));
+    esp_core::session::start(&["tgt".to_string(), "broken".to_string()]).unwrap();
+    let tgt = esp_core::session::fs_for("tgt");
+    let c = serve_check(port, &tgt, false);
+    assert_eq!(c.pending, Pending::Clear, "{c:?}");
+    esp_core::session::record_serve_check(&tgt, &c);
+    // "broken" was never checked: the switch waits and says why.
+    let held = esp_core::session::close(port);
+    assert!(held.engine_ok);
+    assert!(held.switched_to.is_none());
+    assert!(
+        held.held_by.iter().any(|h| h.starts_with("broken")),
+        "{:?}",
+        held.held_by
+    );
+    assert!(esp_core::cachedir::recorded_root().is_none());
+    // The person says they never use "broken" with Oortery (it was never mounted or served).
+    esp_core::ledger::update(|l| l.exclude("broken").is_ok()).unwrap();
+    let done = esp_core::session::close(port);
+    let root = done.switched_to.clone().expect("switched");
+    assert!(root.starts_with(base.join("data")), "{root:?}");
+    assert_eq!(
+        esp_core::cachedir::root_for_this_session(),
+        Some(root.clone())
+    );
     drop(rcd);
+
+    // The next engine starts on the recorded root, and rclone confirms it.
+    let next = Rcd::start_with(&esp_core::RcdOpts {
+        cache_dir: esp_core::cachedir::root_for_this_session(),
+        ..Default::default()
+    })
+    .expect("rcd on the new root");
+    let paths = rc_at_timeout(
+        next.port(),
+        "config/paths",
+        serde_json::json!({}),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(
+        paths["cache"].as_str(),
+        Some(root.to_string_lossy().as_ref())
+    );
+    esp_core::session::end();
+    drop(next);
     let _ = std::fs::remove_dir_all(&base);
 }
