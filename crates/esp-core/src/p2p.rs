@@ -196,9 +196,15 @@ impl Syncthingd {
         self.port
     }
 
+    /// The loopback REST client for this daemon (folder status, scan, completion, local changes,
+    /// events), for what `syncthing cli` does not offer.
+    pub fn rest(&self) -> crate::st_rest::StRest {
+        crate::st_rest::StRest::new(self.port, &self.api_key)
+    }
+
     /// Run a `syncthing cli` subcommand against this daemon. The API key and address go via env
     /// (never argv), so they do not appear in a process listing.
-    fn cli(&self, args: &[&str]) -> Result<String> {
+    pub(crate) fn cli(&self, args: &[&str]) -> Result<String> {
         cli_at(self.port, &self.api_key, &self.home, args)
     }
 
@@ -544,6 +550,74 @@ mod tests {
             id.len() > 40 && id.contains('-'),
             "unexpected device id: {id}"
         );
+        drop(daemon);
+
+        std::env::remove_var("XDG_CONFIG_HOME");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn rest_reads_status_scans_and_streams_events_from_the_real_engine() {
+        if syncthing_path().is_none() {
+            eprintln!("syncthing not installed; skipping");
+            return;
+        }
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("oortery-p2p-rest-{}", std::process::id()));
+        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let daemon = Syncthingd::start().expect("start syncthing");
+        let folder = dir.join("shared");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.txt"), b"hello").unwrap();
+        daemon
+            .cli(&[
+                "config",
+                "folders",
+                "add",
+                "--id",
+                "rest-t",
+                "--label",
+                "R",
+                "--path",
+                folder.to_str().unwrap(),
+            ])
+            .expect("add folder");
+        let rest = daemon.rest();
+
+        // Scan, then wait (bounded) for the documented idle state with nothing needed.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        rest.scan("rest-t").expect("scan");
+        let status = loop {
+            let s = rest.folder_status("rest-t").expect("status");
+            if s.settled() || Instant::now() > deadline {
+                break s;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        };
+        assert!(status.settled(), "folder never settled: {status:?}");
+
+        // The event stream answers, filtered to the types the updater waits on.
+        let ev = rest
+            .events(0, &["StateChanged", "FolderSummary"], 1)
+            .expect("events");
+        assert!(
+            ev.iter()
+                .all(|e| e.kind == "StateChanged" || e.kind == "FolderSummary"),
+            "{ev:?}"
+        );
+
+        // A wrong key is refused (the header is what authenticates).
+        let bad = crate::st_rest::StRest::new(daemon.port(), "wrong");
+        assert!(bad.folder_status("rest-t").is_err());
+
+        // A send-receive folder has no local-only changes to list.
+        assert!(rest
+            .local_changed("rest-t")
+            .expect("localchanged")
+            .is_empty());
         drop(daemon);
 
         std::env::remove_var("XDG_CONFIG_HOME");
