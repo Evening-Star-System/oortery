@@ -43,6 +43,7 @@ pub mod sovereignty;
 pub mod st_rest;
 pub mod stall;
 pub mod tuning;
+pub mod updater;
 pub mod watch;
 
 pub use autostart::{autostart_enabled, set_autostart};

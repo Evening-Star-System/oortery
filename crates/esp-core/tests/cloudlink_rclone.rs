@@ -280,3 +280,78 @@ fn guards_read_bisync_listings_and_look_files_up_directly() {
     drop(e.rcd);
     let _ = std::fs::remove_dir_all(&e.root);
 }
+
+#[test]
+fn one_updater_per_cloud_and_its_run_records_listings() {
+    use esp_core::cloudlink::Mode;
+    use esp_core::updater::{read_lease, run_cloud, CloudOutcome, LinkState};
+    use std::time::Duration;
+    if !rclone_ok() {
+        eprintln!("rclone 1.76 not on PATH; skipping");
+        return;
+    }
+    let e = Env::new("lease");
+    write_at(&e.local.join("a.c9r"), b"a", 60);
+    // First run (resync) as in step 8, then normal runs through run_cloud.
+    e.bisync("s0", Some(Resync::Record)).expect("first run");
+    let scratch = e.root.join("scratch");
+    let link = e.link("s1");
+    let mut st = LinkState {
+        key: "t".into(),
+        ..Default::default()
+    };
+
+    let a = run_cloud(
+        &e.rcd,
+        &link,
+        Mode::TwoWay,
+        ("DEV-A", "Desk"),
+        &mut st,
+        &scratch,
+        Duration::from_secs(60),
+    );
+    assert_eq!(a, CloudOutcome::Done);
+    let lease = read_lease(&e.rcd, &link, &scratch)
+        .unwrap()
+        .expect("lease written");
+    assert_eq!(lease.device_id, "DEV-A");
+    assert!(lease.last_ok.is_some());
+    assert!(st.listing1.is_some() && st.listing2.is_some(), "{st:?}");
+
+    // Another computer stands down while A holds an active lease.
+    let mut st_b = LinkState {
+        key: "b".into(),
+        ..Default::default()
+    };
+    let b = run_cloud(
+        &e.rcd,
+        &link,
+        Mode::TwoWay,
+        ("DEV-B", "Laptop"),
+        &mut st_b,
+        &scratch.join("b"),
+        Duration::from_secs(60),
+    );
+    assert_eq!(
+        b,
+        CloudOutcome::StoodDown {
+            holder: "Desk".into()
+        }
+    );
+
+    // A's next run carries a local edit up and passes both guards.
+    write_at(&e.local.join("a.c9r"), b"edited", 0);
+    let again = run_cloud(
+        &e.rcd,
+        &link,
+        Mode::TwoWay,
+        ("DEV-A", "Desk"),
+        &mut st,
+        &scratch,
+        Duration::from_secs(60),
+    );
+    assert_eq!(again, CloudOutcome::Done);
+    assert_eq!(read(&e.cloud.join("a.c9r")), b"edited");
+    drop(e.rcd);
+    let _ = std::fs::remove_dir_all(&e.root);
+}

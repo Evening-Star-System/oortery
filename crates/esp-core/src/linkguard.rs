@@ -5,6 +5,7 @@
 //!   still exists, the listing lagged: the run must not go ahead, or bisync would delete it locally.
 //! - after a run, every file in the local listing must be found in the cloud under its exact name;
 //!   a remote that hid or rewrote a name is caught here, before the next run reads it as a delete.
+//!
 //! Listings are bisync's own files (cmd/bisync/listing.go: `%s %8d %s %s %s %q` per line).
 
 use anyhow::{bail, Context, Result};
