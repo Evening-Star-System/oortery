@@ -235,6 +235,13 @@ impl Rcd {
         // Refuse a destructive Mirror whose local source is empty/unmounted, so rclone cannot
         // delete the whole destination to match it. Applies to every run path (manual + scheduled).
         crate::jobs::guard_local_mirror_source(job)?;
+        // A job may not write into a Shared folder or its cloud copies (two writers on one tree).
+        if let Some(why) = crate::sharedcfg::load()
+            .ok()
+            .and_then(|f| crate::sharedcfg::job_overlap(job, &f))
+        {
+            anyhow::bail!(why);
+        }
         let backend = crate::tuning::backend_of(self.port, job.dst.remote.as_deref());
         let mut config = crate::tuning::tuning_for(&backend).as_rc_config();
         let overrides = plan.and_then(crate::smart::rc_overrides);

@@ -39,6 +39,7 @@ pub mod secret;
 pub mod session;
 pub mod settings;
 pub mod shared;
+pub mod sharedcfg;
 pub mod smart;
 pub mod sovereignty;
 pub mod st_rest;
