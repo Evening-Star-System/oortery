@@ -259,6 +259,40 @@ impl Rcd {
         if let (Some(obj), Some((filter, _))) = (params.as_object_mut(), &overrides) {
             obj.insert("_filter".into(), filter.clone());
         }
+        if job.mode == crate::jobs::SyncMode::Mirror {
+            // A Mirror whose REMOTE source lists nothing would empty the destination: refuse.
+            if job.src.remote.is_some() {
+                let listed = self.rc(
+                    "operations/list",
+                    serde_json::json!({ "fs": job.src.fs(), "remote": "", "opt": { "noModTime": true, "noMimeType": true } }),
+                )?;
+                let empty = listed
+                    .get("list")
+                    .and_then(|l| l.as_array())
+                    .map(|a| a.is_empty())
+                    .unwrap_or(true);
+                if empty {
+                    anyhow::bail!(
+                        "the source \"{}\" lists nothing; refusing to Mirror so the destination is not wiped",
+                        job.src.display()
+                    );
+                }
+            }
+            // Everything a Mirror replaces or deletes is kept in a dated archive beside the destination.
+            let (archive, needs_filter) = job.dst.mirror_archive(&crate::updater::stamp_now());
+            if let Some(obj) = params.as_object_mut() {
+                let cfg = obj
+                    .entry("_config")
+                    .or_insert_with(|| serde_json::json!({}));
+                cfg["BackupDir"] = serde_json::json!(archive);
+                if needs_filter {
+                    obj.insert(
+                        "_filter".into(),
+                        serde_json::json!({ "FilterRule": ["- /.oortery-archive/**"] }),
+                    );
+                }
+            }
+        }
         let reply = self.rc(job.mode.rc_command(), params)?;
         reply
             .get("jobid")

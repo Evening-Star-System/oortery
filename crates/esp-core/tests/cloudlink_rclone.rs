@@ -555,3 +555,51 @@ fn first_run_on_the_owners_case_loses_nothing_and_revives_nothing() {
     drop(e.rcd);
     let _ = std::fs::remove_dir_all(&e.root);
 }
+
+#[test]
+fn an_existing_mirror_job_now_keeps_what_it_replaces_or_deletes() {
+    use esp_core::jobs::{Endpoint, Job, Schedule, SyncMode};
+    if !rclone_ok() {
+        eprintln!("rclone 1.76 not on PATH; skipping");
+        return;
+    }
+    let e = Env::new("mirror");
+    let (src, dst) = (e.root.join("src"), e.root.join("backup/Photos"));
+    write_at(&src.join("a.jpg"), b"new a", 0);
+    write_at(&dst.join("a.jpg"), b"old a", 600);
+    write_at(&dst.join("gone.jpg"), b"deleted at source", 600);
+    let job = Job {
+        id: "m".into(),
+        name: "m".into(),
+        src: Endpoint::local(src.to_string_lossy()),
+        dst: Endpoint::local(dst.to_string_lossy()),
+        mode: SyncMode::Mirror,
+        schedule: Schedule::default(),
+        last_run: None,
+        at: None,
+    };
+    let id = e.rcd.start_job(&job, "mirror-test").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let st = e.rcd.job_status(id).unwrap();
+        if st.finished {
+            assert!(st.success, "{}", st.error);
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert_eq!(read(&dst.join("a.jpg")), b"new a");
+    assert!(!dst.join("gone.jpg").exists());
+    let arch = e.root.join("backup/.oortery-archive/Photos");
+    let stamp = std::fs::read_dir(&arch)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(read(&stamp.join("a.jpg")), b"old a");
+    assert_eq!(read(&stamp.join("gone.jpg")), b"deleted at source");
+    drop(e.rcd);
+    let _ = std::fs::remove_dir_all(&e.root);
+}

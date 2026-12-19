@@ -286,6 +286,39 @@ impl Endpoint {
         }
     }
 
+    /// Where a Mirror keeps the files it replaces or deletes on this endpoint (multi-device-sync
+    /// S10): `<parent>/.oortery-archive/<leaf>/<stamp>` on the same remote. When the endpoint is a
+    /// remote's root there is no parent, so the archive sits inside it and the returned flag says a
+    /// filter must exclude `/.oortery-archive/**` (rclone allows an overlapping backup dir only then).
+    pub fn mirror_archive(&self, stamp: &str) -> (String, bool) {
+        let path = self.path.trim_end_matches('/');
+        let (parent, leaf) = match path.rsplit_once('/') {
+            Some((p, l)) if !l.is_empty() => (p.to_string(), l.to_string()),
+            _ if !path.is_empty() && self.remote.is_some() => (String::new(), path.to_string()),
+            _ => {
+                return (
+                    self.with_path(
+                        format!("{path}/.oortery-archive/{stamp}").trim_start_matches('/'),
+                    ),
+                    true,
+                )
+            }
+        };
+        let p = if parent.is_empty() {
+            format!(".oortery-archive/{leaf}/{stamp}")
+        } else {
+            format!("{parent}/.oortery-archive/{leaf}/{stamp}")
+        };
+        (self.with_path(&p), false)
+    }
+
+    fn with_path(&self, p: &str) -> String {
+        match &self.remote {
+            Some(r) => format!("{r}:{p}"),
+            None => p.to_string(),
+        }
+    }
+
     /// The restic repository string for this location: a bare local path, or
     /// `rclone:remote:path` so restic backs up over our rclone rail.
     pub fn restic_repo(&self) -> String {
@@ -443,6 +476,31 @@ pub fn guard_local_mirror_source(job: &Job) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod mirror_archive_tests {
+    use super::*;
+
+    #[test]
+    fn mirror_archives_sit_beside_the_destination() {
+        assert_eq!(
+            Endpoint::remote("c", "Backup/Photos").mirror_archive("S"),
+            ("c:Backup/.oortery-archive/Photos/S".into(), false)
+        );
+        assert_eq!(
+            Endpoint::remote("c", "Photos").mirror_archive("S"),
+            ("c:.oortery-archive/Photos/S".into(), false)
+        );
+        assert_eq!(
+            Endpoint::local("/mnt/disk/Photos").mirror_archive("S"),
+            ("/mnt/disk/.oortery-archive/Photos/S".into(), false)
+        );
+        assert_eq!(
+            Endpoint::remote("c", "").mirror_archive("S"),
+            ("c:.oortery-archive/S".into(), true)
+        );
+    }
 }
 
 #[cfg(test)]
