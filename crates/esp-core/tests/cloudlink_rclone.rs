@@ -454,3 +454,104 @@ fn archive_purge_removes_only_old_dated_folders_never_the_lease() {
     drop(e.rcd);
     let _ = std::fs::remove_dir_all(&e.root);
 }
+
+#[test]
+fn first_run_on_the_owners_case_loses_nothing_and_revives_nothing() {
+    use esp_core::firstrun::{preview, run_first};
+    if !rclone_ok() {
+        eprintln!("rclone 1.76 not on PATH; skipping");
+        return;
+    }
+    let e = Env::new("first");
+    // A second cloud (stale backup) next to the record.
+    let other = e.root.join("other/Vault");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("RCLONE_TEST"), b"").unwrap();
+
+    // Record: newer doc, a record-only file.
+    write_at(&e.cloud.join("doc.c9r"), b"master v3", 600);
+    write_at(&e.cloud.join("rec-only.c9r"), b"r", 600);
+    // Device: stale doc, a new-work file (upload) and a long-deleted file (set aside).
+    write_at(&e.local.join("doc.c9r"), b"stale v1", 9000);
+    write_at(&e.local.join("new-work.c9r"), b"w", 60);
+    write_at(&e.local.join("long-deleted.c9r"), b"old", 90000);
+    // Other cloud: stale doc with a LATER date than the record, plus a file deleted long ago.
+    write_at(&other.join("doc.c9r"), b"stale but later-dated", 10);
+    write_at(&other.join("zombie.c9r"), b"z", 90000);
+
+    let record = e.link("first");
+    let mut other_link = e.link("first");
+    other_link.cloud = other.to_string_lossy().into();
+    other_link.cloud_archive = e
+        .root
+        .join("other/.oortery-archive/Vault/first")
+        .to_string_lossy()
+        .into();
+    other_link.workdir = e.root.join("bisync-other").to_string_lossy().into();
+
+    let p = preview(&e.rcd, &record).unwrap();
+    assert_eq!(p.only_cloud, vec!["rec-only.c9r".to_string()]);
+    let mut here = p.only_here.clone();
+    here.sort();
+    assert_eq!(
+        here,
+        vec!["long-deleted.c9r".to_string(), "new-work.c9r".to_string()]
+    );
+    assert_eq!(p.differ, vec!["doc.c9r".to_string()]);
+    assert_eq!(
+        read(&e.local.join("doc.c9r")),
+        b"stale v1",
+        "preview changes nothing"
+    );
+
+    let rep = run_first(
+        &e.rcd,
+        &record,
+        &[other_link],
+        &["long-deleted.c9r".into()],
+        "first",
+    )
+    .unwrap();
+    assert_eq!(rep.set_aside, vec!["long-deleted.c9r".to_string()]);
+    assert!(rep.still_differ.is_empty(), "{:?}", rep.still_differ);
+
+    for side in [&e.local, &e.cloud, &other] {
+        assert_eq!(
+            read(&side.join("doc.c9r")),
+            b"master v3",
+            "record's version everywhere: {side:?}"
+        );
+        assert_eq!(read(&side.join("rec-only.c9r")), b"r");
+        assert_eq!(read(&side.join("new-work.c9r")), b"w");
+        assert!(
+            !side.join("long-deleted.c9r").exists(),
+            "set aside, not uploaded"
+        );
+        assert!(
+            !side.join("zombie.c9r").exists(),
+            "a stale cloud's deleted file never comes back"
+        );
+    }
+    // Nothing lost: every loser is kept, dated, on its own side.
+    assert_eq!(
+        read(&e.root.join("local/.oortery-archive/Vault/first/doc.c9r")),
+        b"stale v1"
+    );
+    assert_eq!(
+        read(
+            &e.root
+                .join("local/.oortery-archive/Vault/first/long-deleted.c9r")
+        ),
+        b"old"
+    );
+    assert_eq!(
+        read(&e.root.join("other/.oortery-archive/Vault/first/doc.c9r")),
+        b"stale but later-dated"
+    );
+    assert_eq!(
+        read(&e.root.join("other/.oortery-archive/Vault/first/zombie.c9r")),
+        b"z"
+    );
+    drop(e.rcd);
+    let _ = std::fs::remove_dir_all(&e.root);
+}

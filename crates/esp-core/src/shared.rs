@@ -194,8 +194,9 @@ impl Syncthingd {
     }
 }
 
-/// "Use the shared version" for one local file: move it into the folder's archive (never deleted)
-/// so Syncthing pulls the shared copy in its place. `rel` must stay inside the folder.
+/// "Use the shared version" for one local file: move it into the local archive BESIDE the folder
+/// (`<parent>/.oortery-archive/<folder>/<stamp>/<rel>`, where bisync's backupDir1 also writes), never
+/// deleted, so Syncthing pulls the shared copy in its place. `rel` must stay inside the folder.
 pub fn set_aside_local(folder: &Path, rel: &str, stamp: &str) -> Result<std::path::PathBuf> {
     let rel_path = Path::new(rel);
     if rel_path.is_absolute()
@@ -205,10 +206,16 @@ pub fn set_aside_local(folder: &Path, rel: &str, stamp: &str) -> Result<std::pat
     {
         bail!("refusing a path outside the folder: {rel}");
     }
+    let name = folder.file_name().context("the folder has no name")?;
+    let parent = folder.parent().context("the folder has no parent")?;
     let src = folder.join(rel_path);
-    let dst = folder.join(".oortery-archive").join(stamp).join(rel_path);
-    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent)?;
+    let dst = parent
+        .join(".oortery-archive")
+        .join(name)
+        .join(stamp)
+        .join(rel_path);
+    if let Some(p) = dst.parent() {
+        std::fs::create_dir_all(p)?;
     }
     std::fs::rename(&src, &dst).with_context(|| format!("moving {} aside", src.display()))?;
     Ok(dst)
@@ -291,7 +298,10 @@ mod tests {
         let moved = set_aside_local(&d, "sub/f.c9r", "2026-12-19_120000").unwrap();
         assert!(!d.join("sub/f.c9r").exists());
         assert_eq!(std::fs::read(&moved).unwrap(), b"x");
-        assert!(moved.starts_with(d.join(".oortery-archive")));
+        assert!(
+            moved.starts_with(d.parent().unwrap().join(".oortery-archive")),
+            "{moved:?}"
+        );
         assert!(set_aside_local(&d, "../evil", "s").is_err());
         assert!(set_aside_local(&d, "/etc/passwd", "s").is_err());
     }

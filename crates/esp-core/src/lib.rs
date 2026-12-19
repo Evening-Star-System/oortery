@@ -18,6 +18,7 @@ pub mod dashboard;
 pub mod desktop;
 pub mod diag;
 pub mod engine;
+pub mod firstrun;
 pub mod glance;
 pub mod heal;
 pub mod jobs;

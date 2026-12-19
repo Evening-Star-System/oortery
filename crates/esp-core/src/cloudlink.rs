@@ -169,6 +169,21 @@ impl Link {
     }
 }
 
+impl Link {
+    /// `sync/sync` making the cloud match this folder exactly (no `--update`), with the cloud's
+    /// replaced or extra files moved to its archive. Used once, in the first run, for clouds that
+    /// are not the record, after the folder already matches the record.
+    pub fn copy_only_params_plain(&self, dry_run: bool) -> Value {
+        json!({
+            "srcFs": self.local,
+            "dstFs": self.cloud,
+            "createEmptySrcDirs": true,
+            "_config": { "BackupDir": self.cloud_archive, "DryRun": dry_run },
+            "_filter": { "FilterRule": FILTER_LINES },
+        })
+    }
+}
+
 /// Why a cloud cannot be a Shared-folder cloud at all, if it cannot.
 pub fn refuse_reason(caps: &Caps) -> Option<&'static str> {
     if !caps.server_move_or_copy {
