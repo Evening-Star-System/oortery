@@ -5,6 +5,11 @@
 
 ---
 
+2026-12-19 Bundled rclone 1.76.0 -> 1.76.1. Fixes Internxt files of 256 MiB or more that already exist in
+the cloud: they were uploaded in full, refused with "File already exists (status 409)" and retried every
+5 minutes forever; 1.76.1 replaces the cloud file instead. Also brings the Go 1.27.4/1.27.5 security fixes
+and rclone's tighter rc rules (Oortery's loopback, authenticated rc is unaffected). No Oortery code change.
+
 2026-12-18 Never lose a file: Unmount, Remove and Quit now ask rclone what is still uploading before
 they act. Unmount names what is waiting and offers to wait, to disconnect anyway (the files stay saved
 and start over next time), or to cancel. Remove never deletes a connection while uploads wait for it: it
