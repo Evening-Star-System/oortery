@@ -472,3 +472,70 @@ mod tests {
         );
     }
 }
+
+/// What a verify (`operations/check`) found between the updater's folder and one cloud.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VerifyReport {
+    pub differ: Vec<String>,
+    pub missing_in_cloud: Vec<String>,
+    pub missing_here: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+impl VerifyReport {
+    pub fn clean(&self) -> bool {
+        self.differ.is_empty()
+            && self.missing_in_cloud.is_empty()
+            && self.missing_here.is_empty()
+            && self.errors.is_empty()
+    }
+}
+
+/// Monthly (and on demand) verify: rclone's own `check`, downloading where the cloud has no hash.
+pub fn verify(rcd: &crate::engine::Rcd, link: &Link) -> Result<VerifyReport> {
+    let v = rcd.rc(
+        "operations/check",
+        json!({
+            "srcFs": link.local,
+            "dstFs": link.cloud,
+            "download": link.caps.hashes.is_empty(),
+            "_filter": { "FilterRule": crate::cloudlink::FILTER_LINES },
+        }),
+    );
+    // check returns an error when files differ; its report is still wanted, so read both shapes.
+    let v = match v {
+        Ok(v) => v,
+        Err(e) => return Err(e).context("checking the cloud copy"),
+    };
+    let arr = |k: &str| -> Vec<String> {
+        v.get(k)
+            .and_then(|a| a.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|s| s.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    Ok(VerifyReport {
+        differ: arr("differ"),
+        missing_in_cloud: arr("missingOnDst"),
+        missing_here: arr("missingOnSrc"),
+        errors: arr("error"),
+    })
+}
+
+/// "Let this computer update the clouds": the person confirmed, so take every cloud's lease even
+/// from another holder. Returns, per cloud, whether this device now holds it.
+pub fn hand_over(
+    rcd: &crate::engine::Rcd,
+    links: &[Link],
+    me: (&str, &str),
+    scratch: &std::path::Path,
+    settle: Duration,
+) -> Vec<Result<bool>> {
+    links
+        .iter()
+        .map(|l| take_lease(rcd, l, me, scratch, settle))
+        .collect()
+}

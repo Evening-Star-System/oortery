@@ -355,3 +355,77 @@ fn one_updater_per_cloud_and_its_run_records_listings() {
     drop(e.rcd);
     let _ = std::fs::remove_dir_all(&e.root);
 }
+
+#[test]
+fn handover_moves_the_lease_and_verify_reports_differences() {
+    use esp_core::cloudlink::Mode;
+    use esp_core::updater::{hand_over, read_lease, run_cloud, verify, CloudOutcome, LinkState};
+    use std::time::Duration;
+    if !rclone_ok() {
+        eprintln!("rclone 1.76 not on PATH; skipping");
+        return;
+    }
+    let e = Env::new("handover");
+    write_at(&e.local.join("a.c9r"), b"a", 60);
+    e.bisync("s0", Some(Resync::Record)).expect("first run");
+    let scratch = e.root.join("scratch");
+    let link = e.link("s1");
+    let mut st = LinkState {
+        key: "h".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        run_cloud(
+            &e.rcd,
+            &link,
+            Mode::TwoWay,
+            ("DEV-A", "Desk"),
+            &mut st,
+            &scratch,
+            Duration::from_secs(60)
+        ),
+        CloudOutcome::Done
+    );
+    assert!(verify(&e.rcd, &link).unwrap().clean());
+
+    // B takes over with the person's yes; A then stands down.
+    let got = hand_over(
+        &e.rcd,
+        std::slice::from_ref(&link),
+        ("DEV-B", "Laptop"),
+        &scratch.join("b"),
+        Duration::from_millis(500),
+    );
+    assert!(matches!(got[0], Ok(true)));
+    assert_eq!(
+        read_lease(&e.rcd, &link, &scratch)
+            .unwrap()
+            .unwrap()
+            .device_id,
+        "DEV-B"
+    );
+    assert_eq!(
+        run_cloud(
+            &e.rcd,
+            &link,
+            Mode::TwoWay,
+            ("DEV-A", "Desk"),
+            &mut st,
+            &scratch,
+            Duration::from_secs(60)
+        ),
+        CloudOutcome::StoodDown {
+            holder: "Laptop".into()
+        }
+    );
+
+    // Verify names a file that differs between the folder and the cloud.
+    write_at(&e.cloud.join("a.c9r"), b"tampered", 0);
+    let r = verify(&e.rcd, &link);
+    match r {
+        Ok(rep) => assert_eq!(rep.differ, vec!["a.c9r".to_string()]),
+        Err(err) => panic!("verify should report, not fail: {err:#}"),
+    }
+    drop(e.rcd);
+    let _ = std::fs::remove_dir_all(&e.root);
+}
