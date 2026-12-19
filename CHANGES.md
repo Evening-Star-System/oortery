@@ -5,6 +5,26 @@
 
 ---
 
+2026-12-19 Shared folders: one folder kept the same on every device through the bundled Syncthing
+engine and in step with every chosen cloud through rclone bisync, run by one computer at a time
+(handover with one click). A folder that already has files joins without publishing or reverting
+anything until you choose. The first run shows a preview from rclone's own check, keeps the copy
+of record's newer versions, never revives files a stale cloud still holds, and keeps every losing
+version in a dated archive. Conflicts keep both versions with Cryptomator-readable names. Large
+deletes stop and ask; cloud-side deletes and uploaded names are confirmed by direct lookup; a
+stuck run stops after 15 minutes and Syncthing is always resumed. Archives are cleared after 30
+days; optional daily restic snapshots keep 30 daily and 52 weekly. Backups can now carry restic
+retention (applied only after a verified snapshot). Mirror jobs now keep what they replace or
+delete in a dated archive, refuse an empty cloud source, and are refused when they overlap a
+shared folder. Settings come only from what rclone reports a storage can do, never from which
+provider it is. Formats are documented in docs/shared-folders.md. Files:
+crates/esp-core/src/st_rest.rs (new), shared.rs (new), cloudlink.rs (new), linkguard.rs (new),
+updater.rs (new), firstrun.rs (new), sharedcfg.rs (new), p2p.rs, engine.rs, jobs.rs, backups.rs,
+lib.rs, dashboard.rs, portable.rs, crates/esp-core/tests/cloudlink_rclone.rs (new),
+crates/esp-core/tests/updater_both_engines.rs (new), crates/esp-core/tests/s3_backend.rs,
+crates/esp/src/shared.rs (new), crates/esp/src/main.rs, crates/esp/src/backups.rs,
+docs/shared-folders.md (new), Cargo.lock (ureq 2.12 added).
+
 2026-12-19 Bundled rclone 1.76.0 -> 1.76.1. Fixes Internxt files of 256 MiB or more that already exist in
 the cloud: they were uploaded in full, refused with "File already exists (status 409)" and retried every
 5 minutes forever; 1.76.1 replaces the cloud file instead. Also brings the Go 1.27.4/1.27.5 security fixes
