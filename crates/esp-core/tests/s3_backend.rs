@@ -139,6 +139,7 @@ fn s3_sync_and_backup_roundtrip() {
             schedule: esp_core::Schedule::Manual,
             last_run: None,
             at: None,
+            retention: None,
         };
         esp_core::save_password(&bjob.id, "it-pw").expect("save pw");
         init_repo(&bjob).expect("init restic repo on S3");

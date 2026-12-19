@@ -429,3 +429,28 @@ fn handover_moves_the_lease_and_verify_reports_differences() {
     drop(e.rcd);
     let _ = std::fs::remove_dir_all(&e.root);
 }
+
+#[test]
+fn archive_purge_removes_only_old_dated_folders_never_the_lease() {
+    use esp_core::updater::purge_archives;
+    if !rclone_ok() {
+        eprintln!("rclone 1.76 not on PATH; skipping");
+        return;
+    }
+    let e = Env::new("purge");
+    let arch = e.root.join("cloud/.oortery-archive/Vault");
+    for d in ["2000-01-01_000000", "2099-01-01_000000"] {
+        write_at(&arch.join(d).join("x.c9r"), b"x", 0);
+    }
+    write_at(&arch.join("updater.json"), b"{}", 0);
+    let purged = purge_archives(&e.rcd, arch.to_str().unwrap()).unwrap();
+    assert_eq!(purged, vec!["2000-01-01_000000".to_string()]);
+    assert!(!arch.join("2000-01-01_000000").exists());
+    assert!(arch.join("2099-01-01_000000/x.c9r").exists());
+    assert!(
+        arch.join("updater.json").exists(),
+        "the lease is never touched"
+    );
+    drop(e.rcd);
+    let _ = std::fs::remove_dir_all(&e.root);
+}

@@ -36,6 +36,61 @@ pub struct BackupJob {
     /// A pinned time of day for Daily/Weekly schedules. `None` keeps the plain interval behaviour.
     #[serde(default)]
     pub at: Option<crate::jobs::DayTime>,
+    /// How many snapshots to keep (restic `forget --keep-*`, then prune). `None` keeps everything,
+    /// as before; Shared folders use `Retention::standard()`.
+    #[serde(default)]
+    pub retention: Option<Retention>,
+}
+
+/// restic's own retention policy (https://restic.readthedocs.io/en/stable/060_forget.html).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Retention {
+    pub keep_daily: u32,
+    pub keep_weekly: u32,
+}
+
+impl Retention {
+    /// 30 daily, then 52 weekly (design step 7).
+    pub fn standard() -> Retention {
+        Retention {
+            keep_daily: 30,
+            keep_weekly: 52,
+        }
+    }
+
+    pub fn args(&self) -> Vec<String> {
+        vec![
+            "--keep-daily".into(),
+            self.keep_daily.to_string(),
+            "--keep-weekly".into(),
+            self.keep_weekly.to_string(),
+            "--prune".into(),
+        ]
+    }
+}
+
+/// Apply a job's retention: `restic forget --keep-daily N --keep-weekly M --prune`. A job without
+/// retention is left untouched.
+pub fn apply_retention(job: &BackupJob) -> Result<()> {
+    let Some(r) = &job.retention else {
+        return Ok(());
+    };
+    let out = restic_cmd(job)?
+        .arg("forget")
+        .args(r.args())
+        .args(retry_lock_args(restic_version()))
+        .output()
+        .context("running restic forget")?;
+    let stderr = parse_restic_stderr(&String::from_utf8_lossy(&out.stderr));
+    let exit = ResticExit::from_status(out.status).refined(&stderr);
+    if exit != ResticExit::Ok {
+        return Err(ResticError {
+            exit,
+            message: failure_message(exit, &stderr, "forget"),
+        }
+        .into());
+    }
+    Ok(())
 }
 
 /// One restic snapshot.
@@ -580,6 +635,8 @@ pub struct BackupReport {
     pub snapshot: String,
     pub partial: bool,
     pub unreadable: Vec<ResticItemError>,
+    /// Set when the snapshot is safe but applying the job's retention failed (shown, never hidden).
+    pub retention_error: Option<String>,
 }
 
 /// How many unreadable files the UI lists before saying "and N more"; Diagnostics gets them all.
@@ -589,7 +646,9 @@ impl BackupReport {
     /// "Backed up, but 3 files could not be read" for a partial run, `None` for a clean one.
     pub fn warning(&self) -> Option<String> {
         if !self.partial {
-            return None;
+            return self.retention_error.as_ref().map(|_| {
+                "Backed up, but old snapshots could not be cleared (see Diagnostics)".to_string()
+            });
         }
         let n = self.unreadable.len();
         Some(match n {
@@ -618,6 +677,15 @@ impl BackupReport {
 
     /// Every unreadable path with restic's reason, one per line, for Diagnostics.
     pub fn diag_lines(&self) -> Vec<String> {
+        if let Some(e) = &self.retention_error {
+            let mut v = self.unreadable_diag();
+            v.push(format!("retention (restic forget --prune) failed: {e}"));
+            return v;
+        }
+        self.unreadable_diag()
+    }
+
+    fn unreadable_diag(&self) -> Vec<String> {
         self.unreadable
             .iter()
             .map(|e| match &e.message {
@@ -657,10 +725,13 @@ pub fn run_backup<F: FnMut(BackupPhase)>(job: &BackupJob, mut on: F) -> Result<B
     // Tally what this snapshot added to the "protected by Oortery" total. Best-effort: a failure
     // to record a vanity counter must never fail a verified backup.
     let _ = crate::sovereignty::record_protected(attempt.data_added);
+    // Retention only after a verified snapshot, so pruning never runs on a repo that just failed.
+    let retention_error = apply_retention(job).err().map(|e| format!("{e:#}"));
     Ok(BackupReport {
         snapshot: attempt.snapshot,
         partial: attempt.exit == ResticExit::Partial,
         unreadable: attempt.stderr.items,
+        retention_error,
     })
 }
 
@@ -825,6 +896,60 @@ mod tests {
     }
 
     #[test]
+    fn retention_keeps_only_what_the_policy_says_after_a_verified_backup() {
+        if restic_path().is_none() {
+            eprintln!("restic not installed; skipping");
+            return;
+        }
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("esp-retention-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::env::set_var("XDG_CONFIG_HOME", base.join("cfg"));
+        let data = base.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let mut job = BackupJob {
+            id: "ret".into(),
+            name: "Ret".into(),
+            sources: vec![data.to_string_lossy().into_owned()],
+            repo: Endpoint::local(base.join("repo").to_string_lossy().into_owned()),
+            excludes: Vec::new(),
+            schedule: Schedule::Manual,
+            last_run: None,
+            at: None,
+            retention: None,
+        };
+        save_password(&job.id, "esp-test-pw").unwrap();
+        init_repo(&job).expect("init");
+        for i in 0..3 {
+            std::fs::write(data.join(format!("f{i}")), format!("v{i}")).unwrap();
+            run_backup(&job, |_| {}).expect("backup");
+        }
+        assert_eq!(
+            list_snapshots(&job).unwrap().len(),
+            3,
+            "no retention: everything kept"
+        );
+        // Three snapshots on the same day: keep-daily 1 keeps the newest of that day.
+        job.retention = Some(Retention {
+            keep_daily: 1,
+            keep_weekly: 0,
+        });
+        std::fs::write(data.join("f3"), "v3").unwrap();
+        let r = run_backup(&job, |_| {}).expect("backup with retention");
+        assert!(r.retention_error.is_none(), "{r:?}");
+        assert_eq!(list_snapshots(&job).unwrap().len(), 1);
+        assert_eq!(
+            Retention::standard().args(),
+            vec!["--keep-daily", "30", "--keep-weekly", "52", "--prune"]
+        );
+        delete_password(&job.id);
+        std::env::remove_var("XDG_CONFIG_HOME");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn backup_snapshot_restore_roundtrip() {
         if restic_path().is_none() {
             eprintln!("restic not installed; skipping");
@@ -852,6 +977,7 @@ mod tests {
             schedule: Schedule::Manual,
             last_run: None,
             at: None,
+            retention: None,
         };
         save_password(&job.id, "esp-test-pw").unwrap();
         init_repo(&job).expect("init");
@@ -889,6 +1015,7 @@ mod tests {
             schedule: Schedule::Manual,
             last_run: None,
             at: None,
+            retention: None,
         };
         assert!(restore(&job, "latest", "/").is_err());
         assert!(restore(&job, "latest", "  ").is_err());
@@ -925,6 +1052,7 @@ mod tests {
             schedule: Schedule::Manual,
             last_run: None,
             at: None,
+            retention: None,
         };
         save_password(&job.id, "pw").unwrap();
         init_repo(&job).expect("init");
@@ -966,6 +1094,7 @@ mod tests {
             schedule: Schedule::Manual,
             last_run: None,
             at: None,
+            retention: None,
         };
         save_password(&job.id, "pw").unwrap();
         init_repo(&job).expect("init");
@@ -1016,6 +1145,7 @@ mod tests {
             schedule: Schedule::Manual,
             last_run: None,
             at: None,
+            retention: None,
         };
         save_password(&job.id, "pw").unwrap();
         init_repo(&job).expect("init");
@@ -1230,6 +1360,7 @@ mod tests {
             snapshot: "abc".into(),
             partial: true,
             unreadable,
+            retention_error: None,
         };
         assert_eq!(
             r.warning().as_deref(),
@@ -1246,6 +1377,7 @@ mod tests {
             snapshot: "abc".into(),
             partial: false,
             unreadable: Vec::new(),
+            retention_error: None,
         };
         assert!(clean.warning().is_none());
     }
@@ -1316,6 +1448,7 @@ mod tests {
             schedule: Schedule::Manual,
             last_run: None,
             at: None,
+            retention: None,
         }
     }
 

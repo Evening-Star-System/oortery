@@ -180,6 +180,7 @@ mod tests {
             schedule: Schedule::Manual,
             last_run: None,
             at: None,
+            retention: None,
         }])
         .unwrap();
         let s = summary();

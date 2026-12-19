@@ -539,3 +539,136 @@ pub fn hand_over(
         .map(|l| take_lease(rcd, l, me, scratch, settle))
         .collect()
 }
+
+/// Days a dated archive folder is kept (design step 7).
+pub const ARCHIVE_KEEP_DAYS: i64 = 30;
+
+/// Archive folder names older than `keep_days` at `now` (unix seconds). Only names that are exactly
+/// a stamp (`YYYY-MM-DD_HHMMSS`) count, so the lease file and anything else is never touched.
+pub fn expired_archives(names: &[String], now: i64, keep_days: i64) -> Vec<String> {
+    names
+        .iter()
+        .filter(|n| {
+            stamp_unix(n)
+                .map(|t| now - t >= keep_days * 86_400)
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect()
+}
+
+/// `YYYY-MM-DD_HHMMSS` (UTC) to unix seconds; None for anything else.
+pub fn stamp_unix(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() != 17 || b[4] != b'-' || b[7] != b'-' || b[10] != b'_' {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| {
+        s.get(r)
+            .filter(|x| x.bytes().all(|c| c.is_ascii_digit()))?
+            .parse::<i64>()
+            .ok()
+    };
+    let (y, mo, d, h, mi, se) = (
+        num(0..4)?,
+        num(5..7)?,
+        num(8..10)?,
+        num(11..13)?,
+        num(13..15)?,
+        num(15..17)?,
+    );
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 59 {
+        return None;
+    }
+    // Days from civil (Howard Hinnant's algorithm), UTC.
+    let y2 = if mo <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h * 3600 + mi * 60 + se)
+}
+
+/// The stamp for a run started now (UTC), used for its archive folder.
+pub fn stamp_now() -> String {
+    let t = unix_now();
+    let days = t.div_euclid(86_400);
+    let secs = t.rem_euclid(86_400);
+    // Civil from days (Hinnant).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!(
+        "{y:04}-{m:02}-{d:02}_{:02}{:02}{:02}",
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    )
+}
+
+/// Purge dated archive folders older than ARCHIVE_KEEP_DAYS under `fs` (the folder's archive root,
+/// e.g. `cloud:.oortery-archive/Vault`). Returns the names purged.
+pub fn purge_archives(rcd: &crate::engine::Rcd, fs: &str) -> Result<Vec<String>> {
+    let v = rcd.rc(
+        "operations/list",
+        json!({ "fs": fs, "remote": "", "opt": { "dirsOnly": true } }),
+    )?;
+    let names: Vec<String> = v
+        .get("list")
+        .and_then(|l| l.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|e| e.get("Name").and_then(|p| p.as_str()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let old = expired_archives(&names, unix_now(), ARCHIVE_KEEP_DAYS);
+    for n in &old {
+        rcd.rc("operations/purge", json!({ "fs": fs, "remote": n }))
+            .with_context(|| format!("purging archive {n}"))?;
+    }
+    Ok(old)
+}
+
+#[cfg(test)]
+mod archive_tests {
+    use super::*;
+
+    #[test]
+    fn stamps_round_trip_and_reject_anything_else() {
+        assert_eq!(stamp_unix("1970-01-01_000000"), Some(0));
+        // 2026-12-19 12:00:00 UTC, computed independently with `date -u -d`.
+        assert_eq!(stamp_unix("2026-12-19_120000"), Some(1_797_681_600));
+        assert!(stamp_unix("updater.json").is_none());
+        assert!(stamp_unix("2026-13-01_000000").is_none());
+        let now = stamp_now();
+        assert!(stamp_unix(&now).is_some(), "{now}");
+        assert!((stamp_unix(&now).unwrap() - unix_now()).abs() <= 2);
+    }
+
+    #[test]
+    fn only_old_dated_folders_expire() {
+        let now = stamp_unix("2026-12-31_000000").unwrap();
+        let names: Vec<String> = [
+            "2026-11-30_000000",
+            "2026-12-02_000000",
+            "updater.json",
+            "notes",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            expired_archives(&names, now, 30),
+            vec!["2026-11-30_000000".to_string()]
+        );
+    }
+}

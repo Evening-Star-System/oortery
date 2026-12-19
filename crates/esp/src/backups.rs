@@ -780,6 +780,11 @@ pub fn present_new(ui: &Rc<Ui>, edit: Option<BackupJob>) {
             schedule,
             last_run: prev_last_run,
             at,
+            // Editing keeps whatever retention the job had (none for backups made here so far).
+            retention: jobs
+                .iter()
+                .find(|j| j.id == id)
+                .and_then(|j| j.retention.clone()),
         };
         match jobs.iter().position(|j| j.id == id) {
             Some(pos) => jobs[pos] = new_job,

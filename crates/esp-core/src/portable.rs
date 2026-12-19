@@ -270,6 +270,7 @@ mod tests {
                 schedule: Schedule::Daily,
                 last_run: None,
                 at: None,
+                retention: None,
             }],
             remotes: vec![],
         };
