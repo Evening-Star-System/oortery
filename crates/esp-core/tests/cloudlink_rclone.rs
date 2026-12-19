@@ -603,3 +603,50 @@ fn an_existing_mirror_job_now_keeps_what_it_replaces_or_deletes() {
     drop(e.rcd);
     let _ = std::fs::remove_dir_all(&e.root);
 }
+
+/// Cryptomator vault shapes (format 8): a folder's `dir.c9r` and a long name's `.c9s/contents.c9r`.
+/// A conflict on either must leave the winner under its real name (else the folder or file would
+/// vanish from the vault) and keep the other as a renamed copy (A9, A4).
+#[test]
+fn vault_conflicts_keep_the_real_name_for_dir_and_shortened_files() {
+    if !rclone_ok() {
+        eprintln!("rclone 1.76 not on PATH; skipping");
+        return;
+    }
+    let e = Env::new("vault");
+    let dir = "d/AB/CDEFG/xyz.c9r/dir.c9r";
+    let long = "d/AB/CDEFG/longname.c9s/contents.c9r";
+    write_at(&e.local.join(dir), b"dirid-1", 600);
+    write_at(&e.local.join(long), b"v1", 600);
+    e.bisync("s1", Some(Resync::Record)).expect("first run");
+
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    write_at(&e.local.join(dir), b"dirid-local", 30);
+    write_at(&e.cloud.join(dir), b"dirid-cloud-newer", 0);
+    write_at(&e.local.join(long), b"local-newer", 0);
+    write_at(&e.cloud.join(long), b"cloud", 30);
+    e.bisync("s2", None).expect("conflict run");
+
+    for side in [&e.local, &e.cloud] {
+        assert_eq!(
+            read(&side.join(dir)),
+            b"dirid-cloud-newer",
+            "dir.c9r keeps its name: {side:?}"
+        );
+        assert_eq!(
+            read(&side.join(long)),
+            b"local-newer",
+            "contents.c9r keeps its name: {side:?}"
+        );
+        let dir_parent = side.join("d/AB/CDEFG/xyz.c9r");
+        let renamed: Vec<_> = std::fs::read_dir(&dir_parent)
+            .unwrap()
+            .filter_map(|x| x.ok().map(|x| x.file_name().to_string_lossy().into_owned()))
+            .filter(|n| n.contains("sync-conflict"))
+            .collect();
+        assert_eq!(renamed.len(), 1, "{renamed:?}");
+        assert!(renamed[0].starts_with("dir.sync-conflict-") && renamed[0].ends_with(".c9r"));
+    }
+    drop(e.rcd);
+    let _ = std::fs::remove_dir_all(&e.root);
+}
