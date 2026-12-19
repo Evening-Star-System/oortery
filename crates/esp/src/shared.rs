@@ -748,21 +748,41 @@ pub fn new_dialog(ui: &Rc<Ui>) {
     snaps_list.set_selection_mode(gtk::SelectionMode::None);
     snaps_list.append(&snaps_row);
     body.append(&snaps_list);
+    body.set_margin_top(12);
+    body.set_margin_bottom(18);
+    body.set_margin_start(18);
+    body.set_margin_end(18);
     let scroll = gtk::ScrolledWindow::new();
-    scroll.set_min_content_height(420);
+    scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
+    scroll.set_vexpand(true);
     scroll.set_child(Some(&body));
 
-    let dialog = adw::AlertDialog::new(Some("New shared folder"), None);
-    dialog.set_extra_child(Some(&scroll));
-    dialog.add_response("cancel", "Cancel");
-    dialog.add_response("create", "Create");
-    dialog.set_response_appearance("create", adw::ResponseAppearance::Suggested);
-    dialog.set_close_response("cancel");
+    let dialog = adw::Dialog::builder()
+        .title("New shared folder")
+        .content_width(600)
+        .content_height(680)
+        .build();
+    let header = adw::HeaderBar::new();
+    header.set_show_end_title_buttons(false);
+    header.set_show_start_title_buttons(false);
+    let cancel = gtk::Button::with_label("Cancel");
+    let create = gtk::Button::with_label("Create");
+    create.add_css_class("suggested-action");
+    header.pack_start(&cancel);
+    header.pack_end(&create);
+    let tv = adw::ToolbarView::new();
+    tv.add_top_bar(&header);
+    tv.set_content(Some(&scroll));
+    dialog.set_child(Some(&tv));
+    {
+        let d = dialog.clone();
+        cancel.connect_clicked(move |_| {
+            d.close();
+        });
+    }
     let u = ui.clone();
-    dialog.connect_response(None, move |_, r| {
-        if r != "create" {
-            return;
-        }
+    let dlg = dialog.clone();
+    create.connect_clicked(move |_| {
         let label = name.text().trim().to_string();
         let local = path.text().trim().to_string();
         if label.is_empty() || !local.starts_with('/') {
@@ -801,6 +821,7 @@ pub fn new_dialog(ui: &Rc<Ui>) {
         if let Err(e) = f.validate() {
             return u.error(&format!("{e}"));
         }
+        dlg.close();
         let fc = f.clone();
         with_engine(&u, move |u, d| {
             let ctl = d.ctl();
