@@ -248,3 +248,35 @@ fn copy_only_keeps_what_it_replaces() {
     drop(e.rcd);
     let _ = std::fs::remove_dir_all(&e.root);
 }
+
+#[test]
+fn guards_read_bisync_listings_and_look_files_up_directly() {
+    use esp_core::linkguard::{after_run, before_run, read_listing_file, stat_exists, Guard};
+    if !rclone_ok() {
+        eprintln!("rclone 1.76 not on PATH; skipping");
+        return;
+    }
+    let e = Env::new("guard");
+    write_at(&e.local.join("a.c9r"), b"a", 60);
+    write_at(&e.local.join("sub/b.c9r"), b"b", 60);
+    let reply = e.bisync("s1", Some(Resync::Record)).expect("first run");
+    let l1 = read_listing_file(reply["listing1"].as_str().unwrap()).unwrap();
+    let l2 = read_listing_file(reply["listing2"].as_str().unwrap()).unwrap();
+    let cloud = e.cloud.to_str().unwrap();
+
+    assert!(stat_exists(&e.rcd, cloud, "sub/b.c9r").unwrap());
+    assert!(!stat_exists(&e.rcd, cloud, "nope.c9r").unwrap());
+    assert_eq!(after_run(&e.rcd, cloud, &l1).unwrap(), Guard::Ok);
+    assert_eq!(before_run(&e.rcd, cloud, &l2).unwrap(), Guard::Ok);
+
+    // A real delete in the cloud is confirmed (the lookup finds nothing), so the guard lets it run.
+    std::fs::remove_file(e.cloud.join("a.c9r")).unwrap();
+    assert_eq!(before_run(&e.rcd, cloud, &l2).unwrap(), Guard::Ok);
+    // A name the cloud lost (simulated by removing it after upload) is caught after the run.
+    assert_eq!(
+        after_run(&e.rcd, cloud, &l1).unwrap(),
+        Guard::NamesLost(vec!["a.c9r".into()])
+    );
+    drop(e.rcd);
+    let _ = std::fs::remove_dir_all(&e.root);
+}

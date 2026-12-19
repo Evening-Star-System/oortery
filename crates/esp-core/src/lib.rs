@@ -22,6 +22,7 @@ pub mod glance;
 pub mod heal;
 pub mod jobs;
 pub mod ledger;
+pub mod linkguard;
 pub mod lock;
 pub mod manifest;
 pub mod mountkeep;
