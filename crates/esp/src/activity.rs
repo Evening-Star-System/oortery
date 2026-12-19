@@ -376,12 +376,7 @@ pub fn start_polling(ui: &Rc<Ui>) {
                 .borrow_mut()
                 .observe(started.elapsed().as_secs_f64(), &act.transfers);
 
-            let speed_text = if act.speed > 1.0 {
-                format!("{}/s", syncs::human_bytes(act.speed as i64))
-            } else {
-                String::new()
-            };
-            ui.activity_speed.set_text(&speed_text);
+            ui.activity_speed.set_text(&speed_text(act));
 
             let mut map = rows.borrow_mut();
             let mut seen = HashSet::new();
@@ -665,6 +660,16 @@ fn transfer_sub(t: &esp_core::Transfer) -> String {
     }
 }
 
+/// The speed figure for the Activity header. rclone's core/stats `speed` is a moving average that is left
+/// at its last value when the last transfer ends (fs/accounting/stats.go stops the average loop without
+/// zeroing it), so it is only shown while something is transferring.
+fn speed_text(act: &esp_core::Activity) -> String {
+    if act.transfers.is_empty() || act.speed <= 1.0 {
+        return String::new();
+    }
+    format!("{}/s", syncs::human_bytes(act.speed as i64))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -678,6 +683,26 @@ mod tests {
             dst_fs: "Internxt:".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn speed_shows_only_while_something_transfers() {
+        // Idle: rclone still reports its last average (15.6 MB/s seen on device), but nothing moves.
+        let idle = esp_core::Activity {
+            speed: 15_600_000.0,
+            transfers: vec![],
+        };
+        assert_eq!(speed_text(&idle), "");
+        let busy = esp_core::Activity {
+            speed: 15_600_000.0,
+            transfers: vec![wb(1, 2)],
+        };
+        assert!(speed_text(&busy).ends_with("/s"), "{}", speed_text(&busy));
+        let still = esp_core::Activity {
+            speed: 0.5,
+            transfers: vec![wb(1, 2)],
+        };
+        assert_eq!(speed_text(&still), "");
     }
 
     #[test]

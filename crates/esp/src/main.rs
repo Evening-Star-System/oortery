@@ -52,8 +52,6 @@ pub struct Ui {
     pub health_icon: gtk::Image,
     pub health_text: gtk::Label,
     pub health_sub: gtk::Label,
-    /// The account-free sovereignty strip: "No account, ever - N places - M devices - X safeguarded".
-    pub sovereignty_label: gtk::Label,
     pub last_backup_label: gtk::Label,
     pub coverage_label: gtk::Label,
     pub overview_onboarding: gtk::Box,
@@ -297,31 +295,6 @@ pub fn update_overview(ui: &Rc<Ui>) {
     };
     ui.health_sub.set_text(&sub);
 
-    // The account-free sovereignty strip. "No account, ever" always leads (the promise holds even
-    // before anything is set up); the live counts and the cumulative protected total join as they
-    // exist, so the line grows with the user instead of showing empty zeros.
-    let sv = esp_core::sovereignty();
-    let mut parts = vec!["No account, ever".to_string()];
-    parts.push(format!(
-        "{} {}",
-        sv.remotes,
-        if sv.remotes == 1 { "place" } else { "places" }
-    ));
-    if sv.devices > 0 {
-        parts.push(format!(
-            "{} {}",
-            sv.devices,
-            if sv.devices == 1 { "device" } else { "devices" }
-        ));
-    }
-    if sv.protected_bytes > 0 {
-        parts.push(format!(
-            "{} safeguarded",
-            crate::syncs::human_bytes(sv.protected_bytes as i64)
-        ));
-    }
-    ui.sovereignty_label.set_text(&parts.join("  \u{00b7}  "));
-
     // Tiles.
     ui.last_backup_label.set_text(
         &s.newest_backup_age
@@ -480,6 +453,11 @@ fn load_css() {
         .stat-number { font-size: 2.3rem; font-weight: 800; }
         .stat-caption { opacity: 0.72; font-size: 0.82rem; letter-spacing: 0.04em; }
         .stat-accent { color: @accent_color; }
+        /* Overview tiles open their page: show it on hover and press. */
+        .overview-tiles > flowboxchild:hover .stat-card {
+                     background: linear-gradient(to bottom, alpha(#ffffff, 0.10), alpha(#8a7cf0, 0.07));
+                     border-color: alpha(@accent_color, 0.35); }
+        .overview-tiles > flowboxchild:active .stat-card { background: alpha(@accent_color, 0.12); }
 
         /* Selected nav reads as a soft periwinkle pill. */
         row.nav { border-radius: 10px; margin: 1px 6px; }
@@ -866,7 +844,6 @@ fn build_ui(app: &adw::Application) {
         health_icon: ov.health_icon,
         health_text: ov.health_text,
         health_sub: ov.health_sub,
-        sovereignty_label: ov.sovereignty,
         last_backup_label: ov.last_backup,
         coverage_label: ov.coverage,
         overview_onboarding: ov.onboarding,
@@ -1027,6 +1004,19 @@ fn build_ui(app: &adw::Application) {
     new_sync_btn.connect_clicked(move |_| syncs::present_new(&ui_for_new_sync, None));
     let ui_for_new_backup = ui.clone();
     new_backup_btn.connect_clicked(move |_| backups::present_new(&ui_for_new_backup, None));
+    // Overview tiles open their page. Tiles are matched by position as inserted in overview_page: LAST BACKUP,
+    // PROTECTED, REMOTES, RUNNING NOW. Setting the stack's page also moves the sidebar highlight (its
+    // visible-child handler resyncs the row).
+    ui.overview_tiles.set_activate_on_single_click(true);
+    let stack_for_tiles = stack.clone();
+    ui.overview_tiles.connect_child_activated(move |_, child| {
+        let page = match child.index() {
+            0 | 1 => "backups",
+            2 => "remotes",
+            _ => "activity",
+        };
+        stack_for_tiles.set_visible_child_name(page);
+    });
     // First-run launcher buttons.
     let ui_connect = ui.clone();
     ov.connect_btn
@@ -1147,7 +1137,6 @@ struct OverviewWidgets {
     health_icon: gtk::Image,
     health_text: gtk::Label,
     health_sub: gtk::Label,
-    sovereignty: gtk::Label,
     last_backup: gtk::Label,
     coverage: gtk::Label,
     remotes: gtk::Label,
@@ -1191,16 +1180,6 @@ fn overview_page(node_count: &Rc<Cell<usize>>) -> OverviewWidgets {
     health_banner.append(&health_icon);
     health_banner.append(&health_texts);
     col.append(&health_banner);
-
-    // The account-free sovereignty strip, right under the verdict: Oortery's whole promise as one
-    // honest line. "No account, ever" leads; the live counts and the cumulative protected total
-    // follow. Filled in update_overview.
-    let sovereignty = gtk::Label::new(None);
-    sovereignty.add_css_class("dim");
-    sovereignty.add_css_class("caption");
-    sovereignty.set_xalign(0.0);
-    sovereignty.set_wrap(true);
-    col.append(&sovereignty);
 
     // The living-sky hero: brand and awe, now secondary to the verdict above it.
     let hero = gtk::DrawingArea::new();
@@ -1313,6 +1292,17 @@ fn overview_page(node_count: &Rc<Cell<usize>>) -> OverviewWidgets {
     let (cov_card, coverage) = stat_card("0/0", "PROTECTED", false);
     let (rem_card, remotes) = stat_card("0", "REMOTES", false);
     let (act_card, active) = stat_card("0", "RUNNING NOW", false);
+    // Each tile opens its page (wired in build_ui, by position).
+    tiles.add_css_class("overview-tiles");
+    for (card, tip) in [
+        (&last_card, "Open Backups"),
+        (&cov_card, "Open Backups"),
+        (&rem_card, "Open Remotes"),
+        (&act_card, "Open Activity"),
+    ] {
+        card.set_tooltip_text(Some(tip));
+        card.set_cursor_from_name(Some("pointer"));
+    }
     tiles.insert(&last_card, -1);
     tiles.insert(&cov_card, -1);
     tiles.insert(&rem_card, -1);
@@ -1327,7 +1317,6 @@ fn overview_page(node_count: &Rc<Cell<usize>>) -> OverviewWidgets {
         health_icon,
         health_text,
         health_sub,
-        sovereignty,
         last_backup,
         coverage,
         remotes,
