@@ -923,9 +923,9 @@ fn present_preview(ui: &Rc<Ui>, f: SharedFolder, p: esp_core::firstrun::Preview,
         }
     };
     let summary = format!(
-        "{} come down from {record}. {} differ on both sides: the newer wins and the other is \
-         kept in its archive. {} already match. {} only on this computer (below). Other clouds \
-         are then made to match, keeping anything they replace. Nothing is deleted.",
+        "Come down from {record}: {}\nOn both sides but different (the newer wins, the other is kept \
+         in its archive): {}\nAlready the same: {}\nOnly on this computer (choose below): {}\n\nAny \
+         other clouds are then made to match, keeping anything they replace. Nothing is deleted.",
         n(p.only_cloud.len()),
         n(p.differ.len()),
         n(p.same),
