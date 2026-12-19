@@ -1,0 +1,250 @@
+//! The cloud link against a real `rclone rcd` (bisync via rc), local folder to a local "cloud"
+//! folder. Proves the options Oortery sends behave as the design says. Skips without rclone >= 1.76.
+
+use esp_core::cloudlink::{write_filters, Caps, Link, Resync};
+use esp_core::engine::Rcd;
+use std::path::{Path, PathBuf};
+
+fn rclone_ok() -> bool {
+    std::process::Command::new("rclone")
+        .arg("version")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("v1.76"))
+        .unwrap_or(false)
+}
+
+struct Env {
+    root: PathBuf,
+    local: PathBuf,
+    cloud: PathBuf,
+    rcd: Rcd,
+    caps: Caps,
+}
+
+impl Env {
+    fn new(tag: &str) -> Env {
+        let root = std::env::temp_dir().join(format!("oortery-link-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (local, cloud) = (root.join("local/Vault"), root.join("cloud/Vault"));
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::create_dir_all(&cloud).unwrap();
+        // bisync's access check needs its marker on both sides.
+        std::fs::write(local.join("RCLONE_TEST"), b"").unwrap();
+        std::fs::write(cloud.join("RCLONE_TEST"), b"").unwrap();
+        write_filters(&root.join("filters.txt")).unwrap();
+        let rcd = Rcd::start().unwrap();
+        let caps = esp_core::cloudlink::caps_at(&rcd, cloud.to_str().unwrap()).unwrap();
+        Env {
+            root,
+            local,
+            cloud,
+            rcd,
+            caps,
+        }
+    }
+
+    fn link(&self, stamp: &str) -> Link {
+        Link {
+            local: self.local.to_string_lossy().into(),
+            cloud: self.cloud.to_string_lossy().into(),
+            local_archive: self
+                .root
+                .join(format!("local/.oortery-archive/Vault/{stamp}"))
+                .to_string_lossy()
+                .into(),
+            cloud_archive: self
+                .root
+                .join(format!("cloud/.oortery-archive/Vault/{stamp}"))
+                .to_string_lossy()
+                .into(),
+            filters_file: self.root.join("filters.txt").to_string_lossy().into(),
+            workdir: self.root.join("bisync").to_string_lossy().into(),
+            max_delete_pct: 20,
+            caps: self.caps.clone(),
+        }
+    }
+
+    fn bisync(&self, stamp: &str, resync: Option<Resync>) -> anyhow::Result<serde_json::Value> {
+        self.rcd.rc(
+            "sync/bisync",
+            self.link(stamp).bisync_params(resync, false, None),
+        )
+    }
+}
+
+fn write_at(p: &Path, body: &[u8], secs_ago: u64) {
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(p, body).unwrap();
+    let t = std::time::SystemTime::now() - std::time::Duration::from_secs(secs_ago);
+    let f = std::fs::File::options().write(true).open(p).unwrap();
+    f.set_modified(t).unwrap();
+}
+
+fn read(p: &Path) -> Vec<u8> {
+    std::fs::read(p).unwrap_or_default()
+}
+
+#[test]
+fn first_run_keeps_every_version_and_later_runs_flow_both_ways() {
+    if !rclone_ok() {
+        eprintln!("rclone 1.76 not on PATH; skipping");
+        return;
+    }
+    let e = Env::new("flow");
+    assert!(e.caps.modtime && e.caps.server_move_or_copy, "{:?}", e.caps);
+
+    // Owner's case: the cloud (record) has a newer doc and a cloud-only file; the device has an
+    // older doc and its own new file.
+    write_at(&e.local.join("doc.c9r"), b"old local", 3600);
+    write_at(&e.cloud.join("doc.c9r"), b"newer in cloud", 60);
+    write_at(&e.cloud.join("d/only-cloud.c9r"), b"c", 60);
+    write_at(&e.local.join("only-local.c9r"), b"l", 60);
+
+    // Dry run first changes nothing.
+    e.rcd
+        .rc(
+            "sync/bisync",
+            e.link("s0").bisync_params(Some(Resync::Record), true, None),
+        )
+        .expect("dry run");
+    assert_eq!(read(&e.local.join("doc.c9r")), b"old local");
+
+    e.bisync("s1", Some(Resync::Record)).expect("first run");
+    assert_eq!(
+        read(&e.local.join("doc.c9r")),
+        b"newer in cloud",
+        "record's newer version wins"
+    );
+    assert_eq!(read(&e.local.join("d/only-cloud.c9r")), b"c");
+    assert_eq!(read(&e.cloud.join("only-local.c9r")), b"l");
+    let lost = e.root.join("local/.oortery-archive/Vault/s1/doc.c9r");
+    assert_eq!(
+        read(&lost),
+        b"old local",
+        "the losing version is kept, dated, on its side"
+    );
+
+    // Normal run: an edit on the device goes up; the replaced cloud copy lands in the cloud archive.
+    write_at(&e.local.join("doc.c9r"), b"edited here", 0);
+    e.bisync("s2", None).expect("run 2");
+    assert_eq!(read(&e.cloud.join("doc.c9r")), b"edited here");
+    assert_eq!(
+        read(&e.root.join("cloud/.oortery-archive/Vault/s2/doc.c9r")),
+        b"newer in cloud"
+    );
+
+    // An edit made directly in the cloud comes down.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    write_at(
+        &e.cloud.join("d/only-cloud.c9r"),
+        b"edited in the cloud app",
+        0,
+    );
+    e.bisync("s3", None).expect("run 3");
+    assert_eq!(
+        read(&e.local.join("d/only-cloud.c9r")),
+        b"edited in the cloud app"
+    );
+
+    // A conflict: both sides changed. The newer keeps the real name, the other is renamed with the
+    // extension kept (so Cryptomator's resolver can read it).
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    write_at(&e.local.join("doc.c9r"), b"device edit", 30);
+    write_at(&e.cloud.join("doc.c9r"), b"cloud edit, newer", 0);
+    e.bisync("s4", None).expect("run 4");
+    assert_eq!(read(&e.local.join("doc.c9r")), b"cloud edit, newer");
+    let renamed: Vec<String> = std::fs::read_dir(&e.local)
+        .unwrap()
+        .filter_map(|d| d.ok().map(|d| d.file_name().to_string_lossy().into_owned()))
+        .filter(|n| n.contains("sync-conflict"))
+        .collect();
+    assert_eq!(renamed.len(), 1, "{renamed:?}");
+    assert!(
+        renamed[0].starts_with("doc.sync-conflict-") && renamed[0].ends_with(".c9r"),
+        "{renamed:?}"
+    );
+    assert_eq!(read(&e.local.join(&renamed[0])), b"device edit");
+    assert!(
+        e.cloud.join(&renamed[0]).exists(),
+        "both sides end with both versions"
+    );
+
+    // Syncthing internals never reach the cloud.
+    std::fs::create_dir_all(e.local.join(".stfolder")).unwrap();
+    write_at(&e.local.join("x.partial"), b"p", 0);
+    e.bisync("s5", None).expect("run 5");
+    assert!(!e.cloud.join(".stfolder").exists() && !e.cloud.join("x.partial").exists());
+
+    drop(e.rcd);
+    let _ = std::fs::remove_dir_all(&e.root);
+}
+
+#[test]
+fn deleting_too_much_stops_before_any_change() {
+    if !rclone_ok() {
+        eprintln!("rclone 1.76 not on PATH; skipping");
+        return;
+    }
+    let e = Env::new("maxdel");
+    for i in 0..10 {
+        write_at(&e.local.join(format!("f{i}.c9r")), b"x", 60);
+    }
+    e.bisync("s1", Some(Resync::Record)).expect("first run");
+    for i in 0..6 {
+        std::fs::remove_file(e.local.join(format!("f{i}.c9r"))).unwrap();
+    }
+    assert!(e.bisync("s2", None).is_err(), "over the limit must stop");
+    assert_eq!(
+        std::fs::read_dir(&e.cloud).unwrap().count(),
+        11,
+        "nothing deleted in the cloud"
+    );
+    // Allow: raise maxDelete for one run (never force).
+    e.rcd
+        .rc(
+            "sync/bisync",
+            e.link("s3").bisync_params(None, false, Some(100)),
+        )
+        .expect("allowed run");
+    assert!(!e.cloud.join("f0.c9r").exists());
+    assert!(
+        e.root
+            .join("cloud/.oortery-archive/Vault/s3/f0.c9r")
+            .exists(),
+        "deletes are archived"
+    );
+    drop(e.rcd);
+    let _ = std::fs::remove_dir_all(&e.root);
+}
+
+#[test]
+fn copy_only_keeps_what_it_replaces() {
+    if !rclone_ok() {
+        eprintln!("rclone 1.76 not on PATH; skipping");
+        return;
+    }
+    let e = Env::new("copy");
+    write_at(&e.local.join("a.c9r"), b"new", 0);
+    write_at(&e.cloud.join("a.c9r"), b"old", 3600);
+    write_at(&e.cloud.join("cloud-only.c9r"), b"z", 60);
+    e.rcd
+        .rc("sync/sync", e.link("s1").copy_only_params(false))
+        .expect("copy only");
+    assert_eq!(read(&e.cloud.join("a.c9r")), b"new");
+    assert_eq!(
+        read(&e.root.join("cloud/.oortery-archive/Vault/s1/a.c9r")),
+        b"old"
+    );
+    assert_eq!(
+        read(
+            &e.root
+                .join("cloud/.oortery-archive/Vault/s1/cloud-only.c9r")
+        ),
+        b"z"
+    );
+    drop(e.rcd);
+    let _ = std::fs::remove_dir_all(&e.root);
+}

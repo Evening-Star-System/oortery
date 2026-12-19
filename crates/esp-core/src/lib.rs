@@ -12,6 +12,7 @@ use std::process::Command;
 pub mod autostart;
 pub mod backups;
 pub mod cachedir;
+pub mod cloudlink;
 pub mod connect;
 pub mod dashboard;
 pub mod desktop;
