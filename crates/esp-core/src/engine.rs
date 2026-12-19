@@ -429,6 +429,33 @@ pub fn rc_at(port: u16, command: &str, params: serde_json::Value) -> Result<serd
         .with_context(|| format!("parsing `rclone rc {command}` reply"))
 }
 
+/// Anything that can make rc calls: the owned daemon (`Rcd`) on the UI thread, or `RcPort` (just
+/// the loopback port, `Send` + `Copy`) on a worker thread for long runs.
+pub trait RcApi {
+    fn rc_call(&self, command: &str, params: serde_json::Value) -> Result<serde_json::Value>;
+
+    fn job_status_of(&self, jobid: i64) -> Result<JobStatus> {
+        let reply = self.rc_call("job/status", serde_json::json!({ "jobid": jobid }))?;
+        serde_json::from_value(reply).context("parsing job/status")
+    }
+}
+
+/// An rc endpoint by port only, safe to move to a worker thread.
+#[derive(Clone, Copy, Debug)]
+pub struct RcPort(pub u16);
+
+impl RcApi for RcPort {
+    fn rc_call(&self, command: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+        rc_at(self.0, command, params)
+    }
+}
+
+impl RcApi for Rcd {
+    fn rc_call(&self, command: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+        self.rc(command, params)
+    }
+}
+
 /// `rc_at` with a deadline: a wedged daemon (the known Internxt listing freeze) must not hang the
 /// caller. The `rclone rc` client is killed at the deadline and the call returns Err.
 pub fn rc_at_timeout(

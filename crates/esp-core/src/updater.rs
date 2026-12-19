@@ -109,7 +109,7 @@ fn lease_location(link: &Link) -> (String, String) {
 
 /// Read the lease as one object (no listing). None when it does not exist yet.
 pub fn read_lease(
-    rcd: &crate::engine::Rcd,
+    rcd: &dyn crate::engine::RcApi,
     link: &Link,
     scratch: &std::path::Path,
 ) -> Result<Option<Lease>> {
@@ -117,7 +117,7 @@ pub fn read_lease(
     std::fs::create_dir_all(scratch)?;
     let local = scratch.join("lease-read.json");
     let _ = std::fs::remove_file(&local);
-    let r = rcd.rc(
+    let r = rcd.rc_call(
         "operations/copyfile",
         json!({ "srcFs": fs, "srcRemote": remote, "dstFs": scratch.to_string_lossy(), "dstRemote": "lease-read.json" }),
     );
@@ -134,7 +134,7 @@ pub fn read_lease(
 }
 
 pub fn write_lease(
-    rcd: &crate::engine::Rcd,
+    rcd: &dyn crate::engine::RcApi,
     link: &Link,
     lease: &Lease,
     scratch: &std::path::Path,
@@ -145,7 +145,7 @@ pub fn write_lease(
         scratch.join("lease-write.json"),
         serde_json::to_vec_pretty(lease)?,
     )?;
-    rcd.rc(
+    rcd.rc_call(
         "operations/copyfile",
         json!({ "srcFs": scratch.to_string_lossy(), "srcRemote": "lease-write.json", "dstFs": fs, "dstRemote": remote }),
     )
@@ -156,7 +156,7 @@ pub fn write_lease(
 /// Take the lease: write it with a fresh token, wait, read it back by object, and keep it only if
 /// our token is still there (the last writer wins; the other device stands down).
 pub fn take_lease(
-    rcd: &crate::engine::Rcd,
+    rcd: &dyn crate::engine::RcApi,
     link: &Link,
     me: (&str, &str),
     scratch: &std::path::Path,
@@ -193,7 +193,7 @@ pub enum CloudOutcome {
 /// Run one cloud: lease, guard, the job with a stall watchdog, guard. Never pauses/resumes Syncthing
 /// itself (the caller does that around all clouds, so resume always happens).
 pub fn run_cloud(
-    rcd: &crate::engine::Rcd,
+    rcd: &dyn crate::engine::RcApi,
     link: &Link,
     mode: Mode,
     me: (&str, &str),
@@ -246,7 +246,7 @@ pub fn run_cloud(
         "sync/sync"
     };
     let jobid = match rcd
-        .rc(cmd, params)
+        .rc_call(cmd, params)
         .ok()
         .and_then(|r| r.get("jobid").and_then(|v| v.as_i64()))
     {
@@ -256,7 +256,7 @@ pub fn run_cloud(
     let mut watch = StallWatch::new(stall);
     let result = loop {
         std::thread::sleep(Duration::from_millis(500));
-        let st = match rcd.job_status(jobid) {
+        let st = match rcd.job_status_of(jobid) {
             Ok(s) => s,
             Err(e) => break Err(e.to_string()),
         };
@@ -264,12 +264,12 @@ pub fn run_cloud(
             break if st.success { Ok(()) } else { Err(st.error) };
         }
         let stats = rcd
-            .rc("core/stats", json!({ "group": group }))
+            .rc_call("core/stats", json!({ "group": group }))
             .unwrap_or_default();
         let bytes = stats.get("bytes").and_then(|v| v.as_i64()).unwrap_or(0);
         let checks = stats.get("checks").and_then(|v| v.as_i64()).unwrap_or(0);
         if watch.stalled(bytes, checks, Instant::now()) {
-            let _ = rcd.rc("job/stop", json!({ "jobid": jobid }));
+            let _ = rcd.rc_call("job/stop", json!({ "jobid": jobid }));
             return CloudOutcome::Stalled;
         }
     };
@@ -278,7 +278,7 @@ pub fn run_cloud(
     }
     if mode == Mode::TwoWay {
         // The reply of an async job is in job/status output.
-        if let Ok(v) = rcd.rc("job/status", json!({ "jobid": jobid })) {
+        if let Ok(v) = rcd.rc_call("job/status", json!({ "jobid": jobid })) {
             let out = v.get("output").cloned().unwrap_or_default();
             state.listing1 = out
                 .get("listing1")
@@ -350,8 +350,8 @@ pub fn wait_settled(rest: &crate::st_rest::StRest, folder: &str, limit: Duration
 /// One full updater run over a Shared folder: settle, pause, every cloud (record first), and the
 /// folder ALWAYS resumed and rescanned, whatever happened.
 pub fn run(
-    st: &crate::p2p::Syncthingd,
-    rcd: &crate::engine::Rcd,
+    st: &crate::p2p::StCtl,
+    rcd: &dyn crate::engine::RcApi,
     folder_id: &str,
     clouds: &mut [(Link, Mode, LinkState)],
     me: (&str, &str),
@@ -386,7 +386,7 @@ pub fn run(
 
 /// At start: resume every folder a previous run paused and never resumed (a crash or kill mid-run).
 /// Returns the folder ids it resumed so the app can say so.
-pub fn recover_paused(st: &crate::p2p::Syncthingd, scratch: &std::path::Path) -> Vec<String> {
+pub fn recover_paused(st: &crate::p2p::StCtl, scratch: &std::path::Path) -> Vec<String> {
     let mut done = Vec::new();
     let Ok(rd) = std::fs::read_dir(scratch) else {
         return done;
@@ -492,8 +492,8 @@ impl VerifyReport {
 }
 
 /// Monthly (and on demand) verify: rclone's own `check`, downloading where the cloud has no hash.
-pub fn verify(rcd: &crate::engine::Rcd, link: &Link) -> Result<VerifyReport> {
-    let v = rcd.rc(
+pub fn verify(rcd: &dyn crate::engine::RcApi, link: &Link) -> Result<VerifyReport> {
+    let v = rcd.rc_call(
         "operations/check",
         json!({
             "srcFs": link.local,
@@ -528,7 +528,7 @@ pub fn verify(rcd: &crate::engine::Rcd, link: &Link) -> Result<VerifyReport> {
 /// "Let this computer update the clouds": the person confirmed, so take every cloud's lease even
 /// from another holder. Returns, per cloud, whether this device now holds it.
 pub fn hand_over(
-    rcd: &crate::engine::Rcd,
+    rcd: &dyn crate::engine::RcApi,
     links: &[Link],
     me: (&str, &str),
     scratch: &std::path::Path,
@@ -616,8 +616,8 @@ pub fn stamp_now() -> String {
 
 /// Purge dated archive folders older than ARCHIVE_KEEP_DAYS under `fs` (the folder's archive root,
 /// e.g. `cloud:.oortery-archive/Vault`). Returns the names purged.
-pub fn purge_archives(rcd: &crate::engine::Rcd, fs: &str) -> Result<Vec<String>> {
-    let v = rcd.rc(
+pub fn purge_archives(rcd: &dyn crate::engine::RcApi, fs: &str) -> Result<Vec<String>> {
+    let v = rcd.rc_call(
         "operations/list",
         json!({ "fs": fs, "remote": "", "opt": { "dirsOnly": true } }),
     )?;
@@ -632,7 +632,7 @@ pub fn purge_archives(rcd: &crate::engine::Rcd, fs: &str) -> Result<Vec<String>>
         .unwrap_or_default();
     let old = expired_archives(&names, unix_now(), ARCHIVE_KEEP_DAYS);
     for n in &old {
-        rcd.rc("operations/purge", json!({ "fs": fs, "remote": n }))
+        rcd.rc_call("operations/purge", json!({ "fs": fs, "remote": n }))
             .with_context(|| format!("purging archive {n}"))?;
     }
     Ok(old)

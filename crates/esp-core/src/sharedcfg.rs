@@ -217,8 +217,8 @@ pub fn save_link_state(id: &str, st: &LinkState) -> Result<()> {
 /// (updater::run settles, pauses, runs each cloud with its guards, always resumes), keep bisync's
 /// listing paths for next time, and clear dated archives older than 30 days on every side.
 pub fn run_folder(
-    st: &crate::p2p::Syncthingd,
-    rcd: &crate::engine::Rcd,
+    st: &crate::p2p::StCtl,
+    rcd: &dyn crate::engine::RcApi,
     f: &SharedFolder,
     me: (&str, &str),
 ) -> Result<Vec<(String, crate::updater::CloudOutcome)>> {

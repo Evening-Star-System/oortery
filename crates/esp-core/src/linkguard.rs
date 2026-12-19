@@ -48,8 +48,8 @@ pub fn missing(expected: &[String], present: &HashSet<String>) -> Vec<String> {
 }
 
 /// Every file path the remote lists under `fs` (recursive).
-pub fn list_files(rcd: &crate::engine::Rcd, fs: &str) -> Result<HashSet<String>> {
-    let v = rcd.rc(
+pub fn list_files(rcd: &dyn crate::engine::RcApi, fs: &str) -> Result<HashSet<String>> {
+    let v = rcd.rc_call(
         "operations/list",
         json!({ "fs": fs, "remote": "", "opt": { "recurse": true, "filesOnly": true, "noModTime": true, "noMimeType": true } }),
     )?;
@@ -64,8 +64,8 @@ pub fn list_files(rcd: &crate::engine::Rcd, fs: &str) -> Result<HashSet<String>>
 }
 
 /// Does `remote` exist as a file under `fs`? A direct lookup, never a listing.
-pub fn stat_exists(rcd: &crate::engine::Rcd, fs: &str, remote: &str) -> Result<bool> {
-    let v = rcd.rc(
+pub fn stat_exists(rcd: &dyn crate::engine::RcApi, fs: &str, remote: &str) -> Result<bool> {
+    let v = rcd.rc_call(
         "operations/stat",
         json!({ "fs": fs, "remote": remote, "opt": { "filesOnly": true } }),
     )?;
@@ -84,7 +84,11 @@ pub enum Guard {
 
 /// Before a run: compare the last cloud listing bisync saved with what the cloud lists now, and
 /// look up each vanished file directly.
-pub fn before_run(rcd: &crate::engine::Rcd, cloud_fs: &str, prior_listing2: &str) -> Result<Guard> {
+pub fn before_run(
+    rcd: &dyn crate::engine::RcApi,
+    cloud_fs: &str,
+    prior_listing2: &str,
+) -> Result<Guard> {
     let prior = parse_listing(prior_listing2)?;
     let now = list_files(rcd, cloud_fs)?;
     let mut lagged = Vec::new();
@@ -101,7 +105,11 @@ pub fn before_run(rcd: &crate::engine::Rcd, cloud_fs: &str, prior_listing2: &str
 }
 
 /// After a run: every file in bisync's new local listing must exist in the cloud under its name.
-pub fn after_run(rcd: &crate::engine::Rcd, cloud_fs: &str, new_listing1: &str) -> Result<Guard> {
+pub fn after_run(
+    rcd: &dyn crate::engine::RcApi,
+    cloud_fs: &str,
+    new_listing1: &str,
+) -> Result<Guard> {
     let local = parse_listing(new_listing1)?;
     let now = list_files(rcd, cloud_fs)?;
     let mut lost = Vec::new();

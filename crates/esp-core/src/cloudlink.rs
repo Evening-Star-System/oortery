@@ -193,9 +193,9 @@ pub fn refuse_reason(caps: &Caps) -> Option<&'static str> {
 }
 
 /// Read a remote's capabilities from the running rcd.
-pub fn caps_at(rcd: &crate::engine::Rcd, fs: &str) -> Result<Caps> {
+pub fn caps_at(rcd: &dyn crate::engine::RcApi, fs: &str) -> Result<Caps> {
     let v = rcd
-        .rc("operations/fsinfo", json!({ "fs": fs }))
+        .rc_call("operations/fsinfo", json!({ "fs": fs }))
         .context("operations/fsinfo")?;
     Ok(Caps::from_fsinfo(&v))
 }

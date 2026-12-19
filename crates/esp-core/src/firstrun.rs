@@ -43,9 +43,9 @@ pub fn parse_combined(lines: &[String]) -> Result<Preview> {
 }
 
 /// The preview for one cloud: rclone's own check of this folder against it, same filters as sync.
-pub fn preview(rcd: &crate::engine::Rcd, link: &Link) -> Result<Preview> {
+pub fn preview(rcd: &dyn crate::engine::RcApi, link: &Link) -> Result<Preview> {
     let v = rcd
-        .rc(
+        .rc_call(
             "operations/check",
             json!({
                 "srcFs": link.local,
@@ -80,7 +80,7 @@ pub struct FirstRunReport {
 /// Run the first run. `set_aside` are the only-here files the person chose not to upload; they are
 /// moved into the local archive (`stamp`), never deleted. Every rclone call carries the same filters.
 pub fn run_first(
-    rcd: &crate::engine::Rcd,
+    rcd: &dyn crate::engine::RcApi,
     record: &Link,
     others: &[Link],
     set_aside: &[String],
@@ -95,7 +95,7 @@ pub fn run_first(
     }
 
     // The record first: newer wins (path2 = the record where it has no modtime); losers archived.
-    rcd.rc(
+    rcd.rc_call(
         "sync/bisync",
         record.bisync_params(Some(Resync::Record), false, None),
     )
@@ -104,9 +104,9 @@ pub fn run_first(
     // Every other cloud: make it match this folder (its extra or older files go to ITS archive, so
     // nothing long deleted comes back), then resync to create bisync's listings.
     for link in others {
-        rcd.rc("sync/sync", link.copy_only_params_plain(false))
+        rcd.rc_call("sync/sync", link.copy_only_params_plain(false))
             .with_context(|| format!("bringing {} up to date", link.cloud))?;
-        rcd.rc(
+        rcd.rc_call(
             "sync/bisync",
             link.bisync_params(Some(Resync::Other), false, None),
         )

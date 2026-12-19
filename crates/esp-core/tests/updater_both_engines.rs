@@ -26,7 +26,9 @@ fn a_run_settles_pauses_syncs_and_always_resumes() {
     std::env::set_var("XDG_CONFIG_HOME", root.join("cfg"));
     let st = Syncthingd::start().unwrap();
     let local = root.join("Vault");
-    st.create_shared_folder("vault", "Vault", &local).unwrap();
+    st.ctl()
+        .create_shared_folder("vault", "Vault", &local)
+        .unwrap();
     std::fs::write(local.join("doc.c9r"), b"hello").unwrap();
     std::fs::write(local.join("RCLONE_TEST"), b"").unwrap();
     let cloud = root.join("cloud/Vault");
@@ -67,20 +69,31 @@ fn a_run_settles_pauses_syncs_and_always_resumes() {
             ..Default::default()
         },
     )];
-    let out = run(&st, &rcd, "vault", &mut clouds, ("DEV-A", "Desk"), &scratch).unwrap();
+    let out = run(
+        &st.ctl(),
+        &rcd,
+        "vault",
+        &mut clouds,
+        ("DEV-A", "Desk"),
+        &scratch,
+    )
+    .unwrap();
     assert_eq!(out, vec![CloudOutcome::Done]);
     assert_eq!(std::fs::read(cloud.join("doc.c9r")).unwrap(), b"edited");
-    assert!(!st.folder_paused("vault").unwrap(), "always resumed");
+    assert!(!st.ctl().folder_paused("vault").unwrap(), "always resumed");
     assert!(
         !cloud.join(".stignore").exists() && !cloud.join(".stfolder").exists(),
         "no Syncthing internals in the cloud"
     );
 
     // A crash mid-run leaves the folder paused with its marker: start-up recovery resumes it.
-    st.set_folder_paused("vault", true).unwrap();
+    st.ctl().set_folder_paused("vault", true).unwrap();
     std::fs::write(scratch.join("paused-vault"), b"").unwrap();
-    assert_eq!(recover_paused(&st, &scratch), vec!["vault".to_string()]);
-    assert!(!st.folder_paused("vault").unwrap());
+    assert_eq!(
+        recover_paused(&st.ctl(), &scratch),
+        vec!["vault".to_string()]
+    );
+    assert!(!st.ctl().folder_paused("vault").unwrap());
 
     drop(st);
     drop(rcd);

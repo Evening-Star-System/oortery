@@ -3,7 +3,7 @@
 //! from home. Everything goes through `syncthing cli` (folder JSON, `paused`, `type`, options) or the
 //! documented REST endpoints in `st_rest` that the CLI lacks. Checked live against Syncthing 2.1.7.
 
-use crate::p2p::Syncthingd;
+use crate::p2p::StCtl;
 use anyhow::{bail, Context, Result};
 use std::path::Path;
 
@@ -103,7 +103,7 @@ pub fn next_join_state(
     Ok(JoinState::Promoted)
 }
 
-impl Syncthingd {
+impl StCtl {
     /// Create (or re-create the config of) a Shared folder at `path` and return how it joined.
     pub fn create_shared_folder(&self, id: &str, label: &str, path: &Path) -> Result<Joined> {
         let joined = if is_empty_dir(path)? {
@@ -371,11 +371,11 @@ mod tests {
         // A: empty folder -> send-receive; then a file appears in it.
         let fa = root.join("fa");
         assert_eq!(
-            a.create_shared_folder("vault", "Vault", &fa).unwrap(),
+            a.ctl().create_shared_folder("vault", "Vault", &fa).unwrap(),
             Joined::SendReceive
         );
         std::fs::write(fa.join("doc.c9r"), b"from A").unwrap();
-        a.share_folder_with("vault", &idb).unwrap();
+        a.ctl().share_folder_with("vault", &idb).unwrap();
         a.rest().scan("vault").unwrap();
 
         // B: non-empty folder (a stale local-only file) -> receive-only.
@@ -383,16 +383,16 @@ mod tests {
         std::fs::create_dir_all(&fb).unwrap();
         std::fs::write(fb.join("stale.c9r"), b"old local").unwrap();
         assert_eq!(
-            b.create_shared_folder("vault", "Vault", &fb).unwrap(),
+            b.ctl().create_shared_folder("vault", "Vault", &fb).unwrap(),
             Joined::ReceiveOnly
         );
-        b.share_folder_with("vault", &ida).unwrap();
+        b.ctl().share_folder_with("vault", &ida).unwrap();
 
         // B receives A's file and, because of its local-only file, asks instead of promoting.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
         let state = loop {
             let _ = b.rest().scan("vault");
-            let st = b.advance_join("vault");
+            let st = b.ctl().advance_join("vault");
             let got = std::fs::read(fb.join("doc.c9r")).ok();
             if let (Ok(JoinState::Choose { local_only }), Some(bytes)) = (&st, got) {
                 if !local_only.is_empty() && bytes == b"from A" {
@@ -412,7 +412,7 @@ mod tests {
             }
         );
         assert_eq!(
-            b.folder_type("vault").unwrap(),
+            b.ctl().folder_type("vault").unwrap(),
             "receiveonly",
             "never promoted automatically"
         );
@@ -423,13 +423,13 @@ mod tests {
         );
 
         // Pause and resume work and are reported.
-        b.set_folder_paused("vault", true).unwrap();
-        assert!(b.folder_paused("vault").unwrap());
-        b.set_folder_paused("vault", false).unwrap();
-        assert!(!b.folder_paused("vault").unwrap());
+        b.ctl().set_folder_paused("vault", true).unwrap();
+        assert!(b.ctl().folder_paused("vault").unwrap());
+        b.ctl().set_folder_paused("vault", false).unwrap();
+        assert!(!b.ctl().folder_paused("vault").unwrap());
 
         // "Keep mine": promote; A then receives B's file.
-        b.accept_local_and_promote("vault").unwrap();
+        b.ctl().accept_local_and_promote("vault").unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
         while std::fs::read(fa.join("stale.c9r")).ok().as_deref() != Some(b"old local".as_slice()) {
             let _ = b.rest().scan("vault");

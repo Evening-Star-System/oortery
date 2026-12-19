@@ -132,6 +132,25 @@ pub fn transfer_bytes_total_at(port: u16, api_key: &str, home: &Path) -> Result<
     Ok(field("inBytesTotal") + field("outBytesTotal"))
 }
 
+/// The connection parameters of a running daemon, `Send` + `Clone`, for worker threads (Shared
+/// folder runs): everything goes through `syncthing cli` (env-passed key) or the loopback REST client.
+#[derive(Clone, Debug)]
+pub struct StCtl {
+    pub port: u16,
+    pub api_key: String,
+    pub home: PathBuf,
+}
+
+impl StCtl {
+    pub fn cli(&self, args: &[&str]) -> Result<String> {
+        cli_at(self.port, &self.api_key, &self.home, args)
+    }
+
+    pub fn rest(&self) -> crate::st_rest::StRest {
+        crate::st_rest::StRest::new(self.port, &self.api_key)
+    }
+}
+
 pub struct Syncthingd {
     port: u16,
     api_key: String,
@@ -194,6 +213,15 @@ impl Syncthingd {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// Worker-thread handle to this daemon.
+    pub fn ctl(&self) -> StCtl {
+        StCtl {
+            port: self.port,
+            api_key: self.api_key.clone(),
+            home: self.home.clone(),
+        }
     }
 
     /// The loopback REST client for this daemon (folder status, scan, completion, local changes,
