@@ -30,6 +30,10 @@ pub fn parse_combined(lines: &[String]) -> Result<Preview> {
     for l in lines {
         let (mark, path) = l.split_at(l.char_indices().nth(1).map(|(i, _)| i).unwrap_or(l.len()));
         let path = path.strip_prefix(' ').unwrap_or(path).to_string();
+        // bisync's access-check marker is Oortery's own, not the person's file.
+        if path == "RCLONE_TEST" {
+            continue;
+        }
         match mark {
             "=" => p.same += 1,
             "-" => p.only_cloud.push(path),

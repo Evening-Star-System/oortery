@@ -17,6 +17,7 @@ mod notify;
 mod peers;
 mod prefs;
 mod quit;
+mod shared;
 mod spinner;
 mod syncs;
 mod tray;
@@ -65,6 +66,9 @@ pub struct Ui {
     pub peers_id: gtk::Label,
     pub peers_qr: gtk::DrawingArea,
     pub peers_started: Cell<bool>,
+    /// Shared folders page list and the service state (runs, watcher, status).
+    pub shared_list: gtk::ListBox,
+    pub shared: shared::SharedState,
     /// Number of jobs currently running (drives the Overview stat).
     pub active_syncs: Rc<Cell<usize>>,
     /// Monotonic counter so each run gets a fresh stats group.
@@ -574,6 +578,11 @@ const PAGES: &[PageDef] = &[
         icon: "folder-symbolic",
     },
     PageDef {
+        name: "shared",
+        title: "Shared folders",
+        icon: "folder-remote-symbolic",
+    },
+    PageDef {
         name: "peers",
         title: "Peers",
         icon: "network-wireless-symbolic",
@@ -601,6 +610,7 @@ fn build_ui(app: &adw::Application) {
     let (syncs_widget, syncs_list, new_sync_btn) = syncs::page();
     let (mounts_widget, mounts_list) = mounts::page();
     let peers_pg = peers::page();
+    let shared_pg = shared::page();
     let (backups_widget, backups_list, new_backup_btn) = backups::page();
     let (activity_widget, activity_speed, activity_list, activity_pause, activity_summary) =
         activity::page();
@@ -608,6 +618,7 @@ fn build_ui(app: &adw::Application) {
     stack.add_named(&remotes_widget, Some("remotes"));
     stack.add_named(&syncs_widget, Some("syncs"));
     stack.add_named(&mounts_widget, Some("mounts"));
+    stack.add_named(&shared_pg.widget, Some("shared"));
     stack.add_named(&peers_pg.widget, Some("peers"));
     stack.add_named(&backups_widget, Some("backups"));
     stack.add_named(&activity_widget, Some("activity"));
@@ -854,6 +865,8 @@ fn build_ui(app: &adw::Application) {
         peers_id: peers_pg.id_label.clone(),
         peers_qr: peers_pg.qr.clone(),
         peers_started: Cell::new(false),
+        shared_list: shared_pg.list.clone(),
+        shared: shared::SharedState::default(),
         active_syncs: Rc::new(Cell::new(0)),
         run_seq: Cell::new(0),
         live_watcher: RefCell::new(None),
@@ -959,6 +972,16 @@ fn build_ui(app: &adw::Application) {
 
     let ui_for_add = ui.clone();
     add_btn.connect_clicked(move |_| add_remote::present(&ui_for_add));
+
+    // Shared folders: list, New, and the background service when any exist.
+    let ui_sh = ui.clone();
+    shared_pg.new_btn.connect_clicked(move |_| {
+        // Peers are listed in the dialog, so bring the engine up first.
+        peers::refresh(&ui_sh);
+        shared::new_dialog(&ui_sh);
+    });
+    shared::refresh(&ui);
+    shared::start_service(&ui);
 
     // Peers: add a device, and start the engine + fill the page the first time it is opened.
     let ui_peers_add = ui.clone();

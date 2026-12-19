@@ -51,6 +51,13 @@ pub struct SharedFolder {
     /// The restic backup job that snapshots this folder daily, if one was created.
     #[serde(default)]
     pub backup_id: Option<String>,
+    /// Daily restic snapshots wanted (design step 7); created before the first run.
+    #[serde(default = "yes")]
+    pub snapshots: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl SharedFolder {
@@ -213,6 +220,72 @@ pub fn save_link_state(id: &str, st: &LinkState) -> Result<()> {
     Ok(())
 }
 
+/// Create the daily snapshot backup for a Shared folder in its copy of record
+/// (`<record>:<parent>/.oortery-restic/<leaf>`): a generated key saved like every other backup's,
+/// a recovery sheet in Downloads, the repository initialised, 30 daily then 52 weekly kept. Returns
+/// the job and where the recovery sheet was written.
+pub fn create_snapshot_backup(f: &SharedFolder) -> Result<(crate::backups::BackupJob, PathBuf)> {
+    let record = f
+        .clouds_in_order()
+        .into_iter()
+        .next()
+        .context("no copy of record")?
+        .clone();
+    let p = record.path.trim_matches('/');
+    let repo_path = match p.rsplit_once('/') {
+        Some((parent, leaf)) => format!("{parent}/.oortery-restic/{leaf}"),
+        None => format!(".oortery-restic/{p}"),
+    };
+    let mut jobs = crate::backups::load_backups().unwrap_or_default();
+    let base = format!("shared-{}", f.id);
+    let mut id = base.clone();
+    let mut n = 2;
+    while jobs.iter().any(|j| j.id == id) {
+        id = format!("{base}-{n}");
+        n += 1;
+    }
+    let job = crate::backups::BackupJob {
+        id: id.clone(),
+        name: format!("{} (shared folder snapshots)", f.label),
+        sources: vec![f.local_path.clone()],
+        repo: crate::jobs::Endpoint::remote(record.remote.clone(), repo_path),
+        excludes: vec![
+            ".stfolder".into(),
+            ".stversions".into(),
+            "*.partial".into(),
+            "RCLONE_TEST".into(),
+        ],
+        schedule: crate::jobs::Schedule::Daily,
+        last_run: None,
+        at: None,
+        retention: Some(crate::backups::Retention::standard()),
+    };
+    let key = crate::secret::generate_recovery_key();
+    crate::backups::save_password(&id, &key)?;
+    let sheet = crate::backups::write_recovery_sheet(&job.name, &job.repo.restic_repo(), &key)?;
+    crate::backups::init_repo(&job).context("creating the snapshot repository")?;
+    jobs.push(job.clone());
+    crate::backups::save_backups(&jobs)?;
+    Ok((job, sheet))
+}
+
+/// bisync's access check (`checkAccess`) needs its `RCLONE_TEST` marker on both sides of every
+/// Two-way link: place it locally and copy it to each Two-way cloud folder.
+pub fn ensure_access_markers(rcd: &dyn crate::engine::RcApi, f: &SharedFolder) -> Result<()> {
+    let local = Path::new(&f.local_path).join("RCLONE_TEST");
+    if !local.exists() {
+        std::fs::write(&local, b"")?;
+    }
+    for c in f.clouds.iter().filter(|c| !c.copy_only) {
+        rcd.rc_call(
+            "operations/copyfile",
+            serde_json::json!({ "srcFs": f.local_path, "srcRemote": "RCLONE_TEST", "dstFs": c.fs(), "dstRemote": "RCLONE_TEST" }),
+        )
+        .with_context(|| format!("placing the access marker in {}", c.fs()))?;
+    }
+    Ok(())
+}
+
 /// One updater run for a Shared folder that has finished its first run: build the links, run them
 /// (updater::run settles, pauses, runs each cloud with its guards, always resumes), keep bisync's
 /// listing paths for next time, and clear dated archives older than 30 days on every side.
@@ -271,6 +344,7 @@ mod tests {
             ],
             first_run_done: false,
             backup_id: None,
+            snapshots: true,
         }
     }
 
