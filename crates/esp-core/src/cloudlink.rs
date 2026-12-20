@@ -106,8 +106,34 @@ pub const FILTER_LINES: &[&str] = &[
     "- ~syncthing~*.tmp",
     "- *.rclone-backup-*",
     "- *.partial",
-    "- .oortery-archive/**",
+    "- /.oortery/**",
 ];
+
+/// Oortery's own folder inside every folder it keeps in step (archive, updater note, access marker),
+/// hidden and excluded from every transfer (multi-device-sync rev 6.7).
+pub const OORTERY_DIR: &str = ".oortery";
+/// bisync's access-check file (`checkFilename`), kept at `.oortery/oortery-check` on both sides. A
+/// distinctive name, because bisync matches it by file name anywhere in the listing.
+pub const ACCESS_MARKER: &str = "oortery-check";
+
+/// The filters for bisync only: the access marker is let back in (bisync cannot check a file its
+/// filters hide, rclone bisync docs "How --check-access handles filters"), then everything else of
+/// Oortery's own is kept out. Every other transfer uses FILTER_LINES alone.
+pub fn bisync_filter_lines() -> Vec<String> {
+    let mut v = vec![format!("+ /{OORTERY_DIR}/{ACCESS_MARKER}")];
+    v.extend(FILTER_LINES.iter().map(|l| l.to_string()));
+    v
+}
+
+/// `<fs>/<sub>` for an rclone fs string, whether or not it already has a path after the colon.
+pub fn fs_join(fs: &str, sub: &str) -> String {
+    let fs = fs.trim_end_matches('/');
+    if fs.ends_with(':') {
+        format!("{fs}{sub}")
+    } else {
+        format!("{fs}/{sub}")
+    }
+}
 
 impl Link {
     /// Parameters for rc `sync/bisync` (two-way).
@@ -128,6 +154,7 @@ impl Link {
             "backupDir2": self.cloud_archive,
             "maxDelete": max_delete_override.unwrap_or(self.max_delete_pct),
             "checkAccess": true,
+            "checkFilename": ACCESS_MARKER,
             "resilient": true,
             "recover": true,
             "maxLock": "10m",
@@ -203,8 +230,8 @@ pub fn caps_at(rcd: &dyn crate::engine::RcApi, fs: &str) -> Result<Caps> {
 /// Write the filters file bisync reads (it must be re-resynced when this changes, bisync.md).
 pub fn write_filters(path: &std::path::Path) -> Result<()> {
     let mut s = String::new();
-    for l in FILTER_LINES {
-        s.push_str(l);
+    for l in bisync_filter_lines() {
+        s.push_str(&l);
         s.push('\n');
     }
     std::fs::write(path, s).with_context(|| format!("writing {}", path.display()))
@@ -218,8 +245,8 @@ mod tests {
         Link {
             local: "/home/u/Vault".into(),
             cloud: "cloud:Vault".into(),
-            local_archive: "/home/u/.oortery-archive/Vault/2026-12-19_120000".into(),
-            cloud_archive: "cloud:.oortery-archive/Vault/2026-12-19_120000".into(),
+            local_archive: "/home/u/Vault/.oortery/archive/2026-12-19_120000".into(),
+            cloud_archive: "cloud:Vault/.oortery/archive/2026-12-19_120000".into(),
             filters_file: "/x/filters".into(),
             workdir: "/x/bisync".into(),
             max_delete_pct: 20,
@@ -322,6 +349,22 @@ mod tests {
     }
 
     #[test]
+    fn bisync_lets_only_the_marker_out_of_oorterys_folder() {
+        let l = bisync_filter_lines();
+        assert_eq!(l[0], "+ /.oortery/oortery-check");
+        assert!(l.contains(&"- /.oortery/**".to_string()));
+        assert!(!FILTER_LINES.iter().any(|f| f.starts_with('+')));
+        let p = link(Caps::default()).bisync_params(None, false, None);
+        assert_eq!(p["checkFilename"], "oortery-check");
+        assert_eq!(fs_join("c:", ".oortery"), "c:.oortery");
+        assert_eq!(fs_join("c:Vault/", ".oortery"), "c:Vault/.oortery");
+        assert_eq!(
+            fs_join("/home/u/Vault", ".oortery"),
+            "/home/u/Vault/.oortery"
+        );
+    }
+
+    #[test]
     fn copy_only_uses_update_only_with_real_modtimes() {
         let with_mt = link(Caps {
             modtime: true,
@@ -333,7 +376,7 @@ mod tests {
         assert!(with_mt["_config"]["BackupDir"]
             .as_str()
             .unwrap()
-            .contains(".oortery-archive"));
+            .contains("/.oortery/archive/"));
         let no_mt = link(Caps {
             server_move_or_copy: true,
             ..Default::default()

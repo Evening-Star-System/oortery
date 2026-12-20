@@ -93,18 +93,13 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
-/// `<cloud parent>:.oortery-archive/<folder>` split into (fs, remote) for copyfile.
+/// `<cloud folder>/.oortery/updater.json` as (fs, remote) for copyfile (rev 6.7.1 fix 6: explicit,
+/// never derived from the archive path).
 fn lease_location(link: &Link) -> (String, String) {
-    // cloud_archive is ".../.oortery-archive/<folder>/<stamp>"; the lease sits one level up.
-    let base = link
-        .cloud_archive
-        .rsplit_once('/')
-        .map(|(b, _)| b)
-        .unwrap_or(&link.cloud_archive);
-    match base.rsplit_once('/') {
-        Some((fs, leaf)) => (fs.to_string(), format!("{leaf}/updater.json")),
-        None => (base.to_string(), "updater.json".to_string()),
-    }
+    (
+        link.cloud.clone(),
+        format!("{}/updater.json", crate::cloudlink::OORTERY_DIR),
+    )
 }
 
 /// Read the lease as one object (no listing). None when it does not exist yet.
@@ -460,7 +455,7 @@ mod tests {
             local: "/l".into(),
             cloud: "cloud:Vault".into(),
             local_archive: "/a/Vault/s".into(),
-            cloud_archive: "cloud:.oortery-archive/Vault/2026-12-19_120000".into(),
+            cloud_archive: "cloud:Vault/.oortery/archive/2026-12-19_120000".into(),
             filters_file: String::new(),
             workdir: String::new(),
             max_delete_pct: 20,
@@ -468,7 +463,7 @@ mod tests {
         };
         assert_eq!(
             lease_location(&l),
-            ("cloud:.oortery-archive".into(), "Vault/updater.json".into())
+            ("cloud:Vault".into(), ".oortery/updater.json".into())
         );
     }
 }
@@ -615,7 +610,7 @@ pub fn stamp_now() -> String {
 }
 
 /// Purge dated archive folders older than ARCHIVE_KEEP_DAYS under `fs` (the folder's archive root,
-/// e.g. `cloud:.oortery-archive/Vault`). Returns the names purged.
+/// e.g. `cloud:Vault/.oortery/archive`). Returns the names purged.
 pub fn purge_archives(rcd: &dyn crate::engine::RcApi, fs: &str) -> Result<Vec<String>> {
     let v = rcd.rc_call(
         "operations/list",

@@ -4,7 +4,7 @@
 //! between runs (bisync's workdir and listings, the filters file, lease staging). Nothing here is
 //! tied to a provider: a cloud is a configured rclone remote plus a path.
 
-use crate::cloudlink::{Caps, Link, Mode};
+use crate::cloudlink::{Caps, Link, Mode, ACCESS_MARKER, OORTERY_DIR};
 use crate::updater::LinkState;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -25,13 +25,9 @@ impl CloudCfg {
         format!("{}:{}", self.remote, self.path.trim_matches('/'))
     }
 
-    /// `<remote>:<parent>/.oortery-archive/<leaf>` (the root of this cloud's dated archives).
+    /// `<cloud folder>/.oortery/archive` (the root of this cloud's dated archives).
     pub fn archive_root(&self) -> String {
-        let p = self.path.trim_matches('/');
-        match p.rsplit_once('/') {
-            Some((parent, leaf)) => format!("{}:{parent}/.oortery-archive/{leaf}", self.remote),
-            None => format!("{}:.oortery-archive/{p}", self.remote),
-        }
+        crate::cloudlink::fs_join(&self.fs(), &format!("{OORTERY_DIR}/archive"))
     }
 }
 
@@ -78,14 +74,11 @@ impl SharedFolder {
         Ok(())
     }
 
-    /// `<local parent>/.oortery-archive/<folder name>` (bisync backupDir1 root, set-aside files).
+    /// `<folder>/.oortery/archive` (bisync backupDir1 root, set-aside files).
     pub fn local_archive_root(&self) -> PathBuf {
-        let p = Path::new(&self.local_path);
-        let name = p.file_name().map(|n| n.to_os_string()).unwrap_or_default();
-        p.parent()
-            .unwrap_or(Path::new("/"))
-            .join(".oortery-archive")
-            .join(name)
+        Path::new(&self.local_path)
+            .join(OORTERY_DIR)
+            .join("archive")
     }
 }
 
@@ -220,23 +213,108 @@ pub fn save_link_state(id: &str, st: &LinkState) -> Result<()> {
     Ok(())
 }
 
-/// Create the daily snapshot backup for a Shared folder in its copy of record
-/// (`<record>:<parent>/.oortery-restic/<leaf>`): a generated key saved like every other backup's,
-/// a recovery sheet in Downloads, the repository initialised, 30 daily then 52 weekly kept. Returns
-/// the job and where the recovery sheet was written.
-pub fn create_snapshot_backup(f: &SharedFolder) -> Result<(crate::backups::BackupJob, PathBuf)> {
+/// FNV-1a 64-bit: a small, stable fingerprint (never changes between versions), used only to keep
+/// two folders with the same name apart.
+fn fnv1a(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Where a folder's daily snapshots live on its copy of record (rev 6.7.1): one hidden
+/// `.oortery/restic/<leaf>-<8 hex>` at the top of that remote, or at the top of its bucket when the
+/// remote's root is a bare bucket list (fsinfo of `<remote>:` says Root "", BucketBased and
+/// BucketBasedRootOK). Never inside the folder, so deleting the folder cannot take its history.
+pub fn snapshot_repo_path(record: &CloudCfg, root_info: &serde_json::Value) -> String {
+    snapshot_path_and_inside(record, root_info).0
+}
+
+/// Where the snapshots go, and whether that is inside the folder: only when the copy of record is a
+/// whole bucket of a bare bucket list (rev 6.7.2, 1a), where nothing outside it exists without
+/// creating a bucket.
+fn snapshot_path_and_inside(record: &CloudCfg, root_info: &serde_json::Value) -> (String, bool) {
+    let p = record.path.trim_matches('/');
+    let leaf = p
+        .rsplit('/')
+        .next()
+        .filter(|l| !l.is_empty())
+        .unwrap_or("root");
+    let key = format!("{leaf}-{:08x}", fnv1a(&record.fs()) as u32);
+    let feat = |k: &str| {
+        root_info
+            .get("Features")
+            .and_then(|f| f.get(k))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    };
+    let root_empty = root_info
+        .get("Root")
+        .and_then(|v| v.as_str())
+        .is_some_and(|r| r.is_empty());
+    let bare_bucket_list = root_empty && feat("BucketBased") && feat("BucketBasedRootOK");
+    match (
+        bare_bucket_list,
+        p.split_once('/').map(|(b, _)| b).or(Some(p)),
+    ) {
+        (true, Some(bucket)) if !bucket.is_empty() => (
+            format!("{bucket}/{OORTERY_DIR}/restic/{key}"),
+            !p.contains('/'),
+        ),
+        _ => (format!("{OORTERY_DIR}/restic/{key}"), false),
+    }
+}
+
+/// Where a folder's daily snapshots would be kept, shown in the first-run preview before anything
+/// is created (rev 6.7.2, 1b).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SnapshotPlace {
+    pub repo: crate::jobs::Endpoint,
+    /// True only when the copy of record is a whole bucket, so the snapshots sit inside the folder.
+    pub inside: bool,
+    /// The storage is bucket based behind a wrapper (BucketBased without BucketBasedRootOK, e.g.
+    /// crypt), so the place may be a new top-level bucket; the preview says so.
+    pub may_create_bucket: bool,
+}
+
+pub fn snapshot_place(rcd: &dyn crate::engine::RcApi, f: &SharedFolder) -> Result<SnapshotPlace> {
     let record = f
         .clouds_in_order()
         .into_iter()
         .next()
         .context("no copy of record")?
         .clone();
-    let p = record.path.trim_matches('/');
-    let repo_path = match p.rsplit_once('/') {
-        Some((parent, leaf)) => format!("{parent}/.oortery-restic/{leaf}"),
-        None => format!(".oortery-restic/{p}"),
-    };
+    let root_info = rcd
+        .rc_call(
+            "operations/fsinfo",
+            serde_json::json!({ "fs": format!("{}:", record.remote) }),
+        )
+        .context("reading what the copy of record's storage can do")?;
+    let (path, inside) = snapshot_path_and_inside(&record, &root_info);
+    let feat = |k: &str| root_info["Features"][k].as_bool().unwrap_or(false);
+    Ok(SnapshotPlace {
+        repo: crate::jobs::Endpoint::remote(record.remote.clone(), path),
+        inside,
+        may_create_bucket: feat("BucketBased") && !feat("BucketBasedRootOK"),
+    })
+}
+
+/// Create the daily snapshot backup for a Shared folder on its copy of record (see
+/// `snapshot_repo_path`): a generated key saved like every other backup's, a recovery sheet in
+/// Downloads, the repository initialised, 30 daily then 52 weekly kept. A snapshot job Oortery
+/// already has for that same repository is reused (the folder was added again; no new sheet).
+/// Returns the job and where a new recovery sheet was written.
+pub fn create_snapshot_backup(
+    rcd: &dyn crate::engine::RcApi,
+    f: &SharedFolder,
+) -> Result<(crate::backups::BackupJob, Option<PathBuf>)> {
+    let repo = snapshot_place(rcd, f)?.repo;
     let mut jobs = crate::backups::load_backups().unwrap_or_default();
+    if let Some(j) = jobs.iter().find(|j| j.repo == repo) {
+        return Ok((j.clone(), None));
+    }
     let base = format!("shared-{}", f.id);
     let mut id = base.clone();
     let mut n = 2;
@@ -248,12 +326,17 @@ pub fn create_snapshot_backup(f: &SharedFolder) -> Result<(crate::backups::Backu
         id: id.clone(),
         name: format!("{} (shared folder snapshots)", f.label),
         sources: vec![f.local_path.clone()],
-        repo: crate::jobs::Endpoint::remote(record.remote.clone(), repo_path),
+        repo,
         excludes: vec![
             ".stfolder".into(),
             ".stversions".into(),
             "*.partial".into(),
-            "RCLONE_TEST".into(),
+            // Absolute, so only Oortery's own folder at the root is left out; a person's
+            // `sub/.oortery` stays in the snapshots.
+            Path::new(&f.local_path)
+                .join(OORTERY_DIR)
+                .to_string_lossy()
+                .into(),
         ],
         schedule: crate::jobs::Schedule::Daily,
         last_run: None,
@@ -262,24 +345,94 @@ pub fn create_snapshot_backup(f: &SharedFolder) -> Result<(crate::backups::Backu
     };
     let key = crate::secret::generate_recovery_key();
     crate::backups::save_password(&id, &key)?;
+    crate::backups::init_repo(&job).with_context(|| {
+        format!(
+            "creating the snapshot repository at {} (if one is already there, it belongs to \
+             another folder or an earlier setup; Oortery never reuses or overwrites it)",
+            job.repo.display()
+        )
+    })?;
     let sheet = crate::backups::write_recovery_sheet(&job.name, &job.repo.restic_repo(), &key)?;
-    crate::backups::init_repo(&job).context("creating the snapshot repository")?;
     jobs.push(job.clone());
     crate::backups::save_backups(&jobs)?;
-    Ok((job, sheet))
+    Ok((job, Some(sheet)))
 }
 
-/// bisync's access check (`checkAccess`) needs its `RCLONE_TEST` marker on both sides of every
-/// Two-way link: place it locally and copy it to each Two-way cloud folder.
+/// What Oortery itself keeps in a folder's `.oortery` (anything else there is the person's).
+/// `restic` only in the whole-bucket case; `*.partial` is rclone's temporary name while a device
+/// writes the updater note (rev 6.7.3).
+const OWN_ENTRIES: &[&str] = &["archive", ACCESS_MARKER, "updater.json", "restic"];
+
+fn foreign_entries(names: impl IntoIterator<Item = String>) -> Vec<String> {
+    names
+        .into_iter()
+        .filter(|n| !OWN_ENTRIES.contains(&n.as_str()) && !n.ends_with(".partial"))
+        .collect()
+}
+
+fn refuse_foreign(place: &str, foreign: &[String]) -> Result<()> {
+    if foreign.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "{place} already has a folder named \".oortery\" with your own files in it ({}). Oortery \
+         keeps its own files there and leaves that folder out of every sync, so rename it first.",
+        foreign.join(", ")
+    )
+}
+
+/// Refuse a local folder whose `.oortery` holds files that are not Oortery's (they would silently be
+/// left out of every sync). Missing or Oortery-only is fine.
+pub fn check_own_folder(local: &Path) -> Result<()> {
+    let dir = local.join(OORTERY_DIR);
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return Ok(());
+    };
+    let names = rd
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned());
+    refuse_foreign(&local.display().to_string(), &foreign_entries(names))
+}
+
+/// The same check for a cloud folder, through rclone (a missing `.oortery` is fine).
+pub fn check_own_folder_cloud(rcd: &dyn crate::engine::RcApi, fs: &str) -> Result<()> {
+    let Ok(v) = rcd.rc_call(
+        "operations/list",
+        serde_json::json!({ "fs": fs, "remote": OORTERY_DIR, "opt": { "noModTime": true } }),
+    ) else {
+        return Ok(());
+    };
+    let names = v
+        .get("list")
+        .and_then(|l| l.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|e| e.get("Name").and_then(|n| n.as_str()).map(String::from))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    refuse_foreign(fs, &foreign_entries(names))
+}
+
+/// bisync's access check (`checkAccess`, `checkFilename`) needs its marker on both sides of every
+/// Two-way link: place `.oortery/oortery-check` locally and copy it to each Two-way cloud folder.
+/// First makes sure no side's `.oortery` holds the person's own files.
 pub fn ensure_access_markers(rcd: &dyn crate::engine::RcApi, f: &SharedFolder) -> Result<()> {
-    let local = Path::new(&f.local_path).join("RCLONE_TEST");
+    check_own_folder(Path::new(&f.local_path))?;
+    for c in &f.clouds {
+        check_own_folder_cloud(rcd, &c.fs())?;
+    }
+    let dir = Path::new(&f.local_path).join(OORTERY_DIR);
+    std::fs::create_dir_all(&dir)?;
+    let local = dir.join(ACCESS_MARKER);
     if !local.exists() {
         std::fs::write(&local, b"")?;
     }
+    let marker = format!("{OORTERY_DIR}/{ACCESS_MARKER}");
     for c in f.clouds.iter().filter(|c| !c.copy_only) {
         rcd.rc_call(
             "operations/copyfile",
-            serde_json::json!({ "srcFs": f.local_path, "srcRemote": "RCLONE_TEST", "dstFs": c.fs(), "dstRemote": "RCLONE_TEST" }),
+            serde_json::json!({ "srcFs": f.local_path, "srcRemote": marker, "dstFs": c.fs(), "dstRemote": marker }),
         )
         .with_context(|| format!("placing the access marker in {}", c.fs()))?;
     }
@@ -362,17 +515,70 @@ mod tests {
     }
 
     #[test]
-    fn archives_sit_beside_each_copy() {
+    fn archives_sit_inside_each_copy() {
         let f = folder();
         assert_eq!(
             f.clouds[0].archive_root(),
-            "b:Backups/.oortery-archive/Vault"
+            "b:Backups/Vault/.oortery/archive"
         );
-        assert_eq!(f.clouds[1].archive_root(), "a:.oortery-archive/Vault");
+        assert_eq!(f.clouds[1].archive_root(), "a:Vault/.oortery/archive");
         assert_eq!(
             f.local_archive_root(),
-            PathBuf::from("/home/u/.oortery-archive/Vault")
+            PathBuf::from("/home/u/Vault/.oortery/archive")
         );
+    }
+
+    #[test]
+    fn snapshots_go_to_the_top_of_the_record_or_its_bucket() {
+        let rec = |remote: &str, path: &str| CloudCfg {
+            remote: remote.into(),
+            path: path.into(),
+            copy_only: false,
+            record: true,
+        };
+        let info = |root: &str, bucket: bool, root_ok: bool| serde_json::json!({ "Root": root, "Features": { "BucketBased": bucket, "BucketBasedRootOK": root_ok } });
+        // A plain drive: top of the remote.
+        let p = snapshot_repo_path(&rec("proton", "Vault"), &info("", false, false));
+        assert!(p.starts_with(".oortery/restic/Vault-"), "{p}");
+        // A bare bucket list (s3-like): top of the folder's bucket.
+        let p = snapshot_repo_path(&rec("s3", "bkt/Docs/Vault"), &info("", true, true));
+        assert!(p.starts_with("bkt/.oortery/restic/Vault-"), "{p}");
+        assert!(!snapshot_path_and_inside(&rec("s3", "bkt/Vault"), &info("", true, true)).1);
+        // The copy of record IS a whole bucket: the only place is inside it, and that is said.
+        let (p, inside) = snapshot_path_and_inside(&rec("s3", "Photos"), &info("", true, true));
+        assert!(
+            p.starts_with("Photos/.oortery/restic/Photos-") && inside,
+            "{p}"
+        );
+        // An alias into a bucket (Root "bkt") and crypt (RootOK false): top of the remote.
+        let p = snapshot_repo_path(&rec("al", "Vault"), &info("bkt", true, true));
+        assert!(p.starts_with(".oortery/restic/Vault-"), "{p}");
+        let p = snapshot_repo_path(&rec("cr", "Vault"), &info("", true, false));
+        assert!(p.starts_with(".oortery/restic/Vault-"), "{p}");
+        // Same name, different place: different repositories; same place: same one.
+        let a = snapshot_repo_path(&rec("p", "Work/Docs"), &info("", false, false));
+        let b = snapshot_repo_path(&rec("p", "Home/Docs"), &info("", false, false));
+        assert_ne!(a, b);
+        assert_eq!(
+            a,
+            snapshot_repo_path(&rec("p", "Work/Docs/"), &info("", false, false))
+        );
+    }
+
+    #[test]
+    fn a_persons_own_oortery_folder_is_refused() {
+        let d = std::env::temp_dir().join(format!("oort-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".oortery/archive")).unwrap();
+        std::fs::write(d.join(".oortery/oortery-check"), b"").unwrap();
+        std::fs::write(d.join(".oortery/updater.json.a1b2c3d4.partial"), b"").unwrap();
+        std::fs::create_dir_all(d.join(".oortery/restic")).unwrap();
+        assert!(check_own_folder(&d).is_ok());
+        std::fs::write(d.join(".oortery/notes.txt"), b"mine").unwrap();
+        let e = check_own_folder(&d).unwrap_err().to_string();
+        assert!(e.contains("notes.txt"), "{e}");
+        assert!(check_own_folder(&d.join("missing")).is_ok());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

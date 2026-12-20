@@ -14,9 +14,10 @@ pub const VERSION_MAX_AGE_S: u64 = 2_592_000;
 pub const VERSION_CLEANUP_S: u64 = 3_600;
 
 /// Lines Oortery keeps in a shared folder's `.stignore` so rclone's own working files and Oortery's
-/// archive never travel between devices (rclone writes `<name>.<8hex>.partial` while downloading,
-/// fs/operations/copy.go; bisync's access-check file is RCLONE_TEST).
-pub const STIGNORE_LINES: &[&str] = &["*.partial", "RCLONE_TEST", ".oortery-archive"];
+/// own folder never travel between devices (rclone writes `<name>.<8hex>.partial` while
+/// downloading, fs/operations/copy.go). `/.oortery` is anchored to the folder root (Syncthing
+/// ignoring docs), so a person's own `sub/.oortery` still syncs.
+pub const STIGNORE_LINES: &[&str] = &["*.partial", "/.oortery"];
 
 /// How a folder joined: an empty folder publishes nothing, so it joins send-receive at once; a
 /// non-empty one joins receive-only until the person has decided about its local files.
@@ -194,8 +195,8 @@ impl StCtl {
     }
 }
 
-/// "Use the shared version" for one local file: move it into the local archive BESIDE the folder
-/// (`<parent>/.oortery-archive/<folder>/<stamp>/<rel>`, where bisync's backupDir1 also writes), never
+/// "Use the shared version" for one local file: move it into the folder's own hidden archive
+/// (`<folder>/.oortery/archive/<stamp>/<rel>`, where bisync's backupDir1 also writes), never
 /// deleted, so Syncthing pulls the shared copy in its place. `rel` must stay inside the folder.
 pub fn set_aside_local(folder: &Path, rel: &str, stamp: &str) -> Result<std::path::PathBuf> {
     let rel_path = Path::new(rel);
@@ -206,12 +207,17 @@ pub fn set_aside_local(folder: &Path, rel: &str, stamp: &str) -> Result<std::pat
     {
         bail!("refusing a path outside the folder: {rel}");
     }
-    let name = folder.file_name().context("the folder has no name")?;
-    let parent = folder.parent().context("the folder has no parent")?;
+    if rel_path
+        .components()
+        .next()
+        .is_some_and(|c| c.as_os_str() == crate::cloudlink::OORTERY_DIR)
+    {
+        bail!("refusing to set aside Oortery's own folder: {rel}");
+    }
     let src = folder.join(rel_path);
-    let dst = parent
-        .join(".oortery-archive")
-        .join(name)
+    let dst = folder
+        .join(crate::cloudlink::OORTERY_DIR)
+        .join("archive")
         .join(stamp)
         .join(rel_path);
     if let Some(p) = dst.parent() {
@@ -299,9 +305,10 @@ mod tests {
         assert!(!d.join("sub/f.c9r").exists());
         assert_eq!(std::fs::read(&moved).unwrap(), b"x");
         assert!(
-            moved.starts_with(d.parent().unwrap().join(".oortery-archive")),
+            moved.starts_with(d.join(".oortery/archive/2026-12-19_120000")),
             "{moved:?}"
         );
+        assert!(set_aside_local(&d, ".oortery/archive", "s").is_err());
         assert!(set_aside_local(&d, "../evil", "s").is_err());
         assert!(set_aside_local(&d, "/etc/passwd", "s").is_err());
     }

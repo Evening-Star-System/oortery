@@ -30,8 +30,10 @@ impl Env {
         std::fs::create_dir_all(&local).unwrap();
         std::fs::create_dir_all(&cloud).unwrap();
         // bisync's access check needs its marker on both sides.
-        std::fs::write(local.join("RCLONE_TEST"), b"").unwrap();
-        std::fs::write(cloud.join("RCLONE_TEST"), b"").unwrap();
+        std::fs::create_dir_all(local.join(".oortery")).unwrap();
+        std::fs::write(local.join(".oortery/oortery-check"), b"").unwrap();
+        std::fs::create_dir_all(cloud.join(".oortery")).unwrap();
+        std::fs::write(cloud.join(".oortery/oortery-check"), b"").unwrap();
         write_filters(&root.join("filters.txt")).unwrap();
         let rcd = Rcd::start().unwrap();
         let caps = esp_core::cloudlink::caps_at(&rcd, cloud.to_str().unwrap()).unwrap();
@@ -50,12 +52,12 @@ impl Env {
             cloud: self.cloud.to_string_lossy().into(),
             local_archive: self
                 .root
-                .join(format!("local/.oortery-archive/Vault/{stamp}"))
+                .join(format!("local/Vault/.oortery/archive/{stamp}"))
                 .to_string_lossy()
                 .into(),
             cloud_archive: self
                 .root
-                .join(format!("cloud/.oortery-archive/Vault/{stamp}"))
+                .join(format!("cloud/Vault/.oortery/archive/{stamp}"))
                 .to_string_lossy()
                 .into(),
             filters_file: self.root.join("filters.txt").to_string_lossy().into(),
@@ -120,7 +122,7 @@ fn first_run_keeps_every_version_and_later_runs_flow_both_ways() {
     );
     assert_eq!(read(&e.local.join("d/only-cloud.c9r")), b"c");
     assert_eq!(read(&e.cloud.join("only-local.c9r")), b"l");
-    let lost = e.root.join("local/.oortery-archive/Vault/s1/doc.c9r");
+    let lost = e.root.join("local/Vault/.oortery/archive/s1/doc.c9r");
     assert_eq!(
         read(&lost),
         b"old local",
@@ -132,7 +134,7 @@ fn first_run_keeps_every_version_and_later_runs_flow_both_ways() {
     e.bisync("s2", None).expect("run 2");
     assert_eq!(read(&e.cloud.join("doc.c9r")), b"edited here");
     assert_eq!(
-        read(&e.root.join("cloud/.oortery-archive/Vault/s2/doc.c9r")),
+        read(&e.root.join("cloud/Vault/.oortery/archive/s2/doc.c9r")),
         b"newer in cloud"
     );
 
@@ -212,7 +214,7 @@ fn deleting_too_much_stops_before_any_change() {
     assert!(!e.cloud.join("f0.c9r").exists());
     assert!(
         e.root
-            .join("cloud/.oortery-archive/Vault/s3/f0.c9r")
+            .join("cloud/Vault/.oortery/archive/s3/f0.c9r")
             .exists(),
         "deletes are archived"
     );
@@ -235,13 +237,13 @@ fn copy_only_keeps_what_it_replaces() {
         .expect("copy only");
     assert_eq!(read(&e.cloud.join("a.c9r")), b"new");
     assert_eq!(
-        read(&e.root.join("cloud/.oortery-archive/Vault/s1/a.c9r")),
+        read(&e.root.join("cloud/Vault/.oortery/archive/s1/a.c9r")),
         b"old"
     );
     assert_eq!(
         read(
             &e.root
-                .join("cloud/.oortery-archive/Vault/s1/cloud-only.c9r")
+                .join("cloud/Vault/.oortery/archive/s1/cloud-only.c9r")
         ),
         b"z"
     );
@@ -438,7 +440,7 @@ fn archive_purge_removes_only_old_dated_folders_never_the_lease() {
         return;
     }
     let e = Env::new("purge");
-    let arch = e.root.join("cloud/.oortery-archive/Vault");
+    let arch = e.root.join("cloud/Vault/.oortery/archive");
     for d in ["2000-01-01_000000", "2099-01-01_000000"] {
         write_at(&arch.join(d).join("x.c9r"), b"x", 0);
     }
@@ -466,7 +468,8 @@ fn first_run_on_the_owners_case_loses_nothing_and_revives_nothing() {
     // A second cloud (stale backup) next to the record.
     let other = e.root.join("other/Vault");
     std::fs::create_dir_all(&other).unwrap();
-    std::fs::write(other.join("RCLONE_TEST"), b"").unwrap();
+    std::fs::create_dir_all(other.join(".oortery")).unwrap();
+    std::fs::write(other.join(".oortery/oortery-check"), b"").unwrap();
 
     // Record: newer doc, a record-only file.
     write_at(&e.cloud.join("doc.c9r"), b"master v3", 600);
@@ -484,7 +487,7 @@ fn first_run_on_the_owners_case_loses_nothing_and_revives_nothing() {
     other_link.cloud = other.to_string_lossy().into();
     other_link.cloud_archive = e
         .root
-        .join("other/.oortery-archive/Vault/first")
+        .join("other/Vault/.oortery/archive/first")
         .to_string_lossy()
         .into();
     other_link.workdir = e.root.join("bisync-other").to_string_lossy().into();
@@ -534,22 +537,22 @@ fn first_run_on_the_owners_case_loses_nothing_and_revives_nothing() {
     }
     // Nothing lost: every loser is kept, dated, on its own side.
     assert_eq!(
-        read(&e.root.join("local/.oortery-archive/Vault/first/doc.c9r")),
+        read(&e.root.join("local/Vault/.oortery/archive/first/doc.c9r")),
         b"stale v1"
     );
     assert_eq!(
         read(
             &e.root
-                .join("local/.oortery-archive/Vault/first/long-deleted.c9r")
+                .join("local/Vault/.oortery/archive/first/long-deleted.c9r")
         ),
         b"old"
     );
     assert_eq!(
-        read(&e.root.join("other/.oortery-archive/Vault/first/doc.c9r")),
+        read(&e.root.join("other/Vault/.oortery/archive/first/doc.c9r")),
         b"stale but later-dated"
     );
     assert_eq!(
-        read(&e.root.join("other/.oortery-archive/Vault/first/zombie.c9r")),
+        read(&e.root.join("other/Vault/.oortery/archive/first/zombie.c9r")),
         b"z"
     );
     drop(e.rcd);
@@ -591,7 +594,7 @@ fn an_existing_mirror_job_now_keeps_what_it_replaces_or_deletes() {
     }
     assert_eq!(read(&dst.join("a.jpg")), b"new a");
     assert!(!dst.join("gone.jpg").exists());
-    let arch = e.root.join("backup/.oortery-archive/Photos");
+    let arch = e.root.join("backup/Photos/.oortery/archive");
     let stamp = std::fs::read_dir(&arch)
         .unwrap()
         .next()
@@ -648,5 +651,63 @@ fn vault_conflicts_keep_the_real_name_for_dir_and_shortened_files() {
         assert!(renamed[0].starts_with("dir.sync-conflict-") && renamed[0].ends_with(".c9r"));
     }
     drop(e.rcd);
+    let _ = std::fs::remove_dir_all(&e.root);
+}
+
+/// A35: after a first run and one update, nothing Oortery writes exists outside the folder on either
+/// side, Oortery's own `.oortery` holds only its own things and travels nowhere, and a person's own
+/// `sub/.oortery` syncs like any other file.
+#[test]
+fn oorterys_own_files_stay_inside_the_folder() {
+    if !rclone_ok() {
+        eprintln!("rclone 1.76 not on PATH; skipping");
+        return;
+    }
+    let e = Env::new("clean");
+    write_at(&e.local.join("doc.c9r"), b"v1", 600);
+    write_at(&e.local.join("sub/.oortery/mine.txt"), b"person's own", 600);
+    e.bisync("s1", Some(Resync::Record)).expect("first run");
+    write_at(&e.local.join("doc.c9r"), b"v2", 10);
+    std::fs::remove_file(e.local.join("sub/.oortery/mine.txt")).ok();
+    write_at(
+        &e.local.join("sub/.oortery/mine.txt"),
+        b"person's own v2",
+        5,
+    );
+    e.bisync("s2", None).expect("update");
+
+    let names = |d: &Path| -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|x| x.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    };
+    // Nothing beside either folder.
+    assert_eq!(names(&e.root.join("local")), vec!["Vault"]);
+    assert_eq!(names(&e.root.join("cloud")), vec!["Vault"]);
+    // Inside, only Oortery's own entries in its folder; the replaced doc is in the archive.
+    // (this side replaced nothing, so it may have no archive yet)
+    assert!(names(&e.local.join(".oortery"))
+        .iter()
+        .all(|n| n == "archive" || n == "oortery-check"));
+    assert!(e.local.join(".oortery/oortery-check").exists());
+    assert_eq!(
+        names(&e.cloud.join(".oortery")),
+        vec!["archive", "oortery-check"]
+    );
+    assert_eq!(
+        read(&e.cloud.join(".oortery/archive/s2/doc.c9r")),
+        b"v1",
+        "the replaced version is kept inside the cloud folder"
+    );
+    // The archive never travelled to the other side as data.
+    assert!(!e.local.join(".oortery/archive/s2/doc.c9r").exists());
+    // A person's own sub/.oortery is synced, not hidden.
+    assert_eq!(
+        read(&e.cloud.join("sub/.oortery/mine.txt")),
+        b"person's own v2"
+    );
     let _ = std::fs::remove_dir_all(&e.root);
 }

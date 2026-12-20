@@ -30,10 +30,12 @@ fn a_run_settles_pauses_syncs_and_always_resumes() {
         .create_shared_folder("vault", "Vault", &local)
         .unwrap();
     std::fs::write(local.join("doc.c9r"), b"hello").unwrap();
-    std::fs::write(local.join("RCLONE_TEST"), b"").unwrap();
+    std::fs::create_dir_all(local.join(".oortery")).unwrap();
+    std::fs::write(local.join(".oortery/oortery-check"), b"").unwrap();
     let cloud = root.join("cloud/Vault");
     std::fs::create_dir_all(&cloud).unwrap();
-    std::fs::write(cloud.join("RCLONE_TEST"), b"").unwrap();
+    std::fs::create_dir_all(cloud.join(".oortery")).unwrap();
+    std::fs::write(cloud.join(".oortery/oortery-check"), b"").unwrap();
     write_filters(&root.join("filters.txt")).unwrap();
 
     let rcd = Rcd::start().unwrap();
@@ -41,11 +43,11 @@ fn a_run_settles_pauses_syncs_and_always_resumes() {
         local: local.to_string_lossy().into(),
         cloud: cloud.to_string_lossy().into(),
         local_archive: root
-            .join(".oortery-archive/Vault/s1")
+            .join("Vault/.oortery/archive/s1")
             .to_string_lossy()
             .into(),
         cloud_archive: root
-            .join("cloud/.oortery-archive/Vault/s1")
+            .join("cloud/Vault/.oortery/archive/s1")
             .to_string_lossy()
             .into(),
         filters_file: root.join("filters.txt").to_string_lossy().into(),

@@ -5,6 +5,27 @@
 
 ---
 
+2026-12-19 Every page now has a small "i" button beside its heading that explains, in plain words,
+what the page is for and how to use it well (for example, that a big library is best uploaded with a
+Copy sync from an organised folder rather than pasted into a mount). The texts live in one file and
+were checked against the code. Files: crates/esp/src/help.rs (new), crates/esp/src/main.rs,
+syncs.rs, mounts.rs, shared.rs, peers.rs, backups.rs, activity.rs.
+
+2026-12-19 The maker's name, Evening Star Productions, sits at the bottom of the sidebar as a link to
+https://productions.eveningstar.app, and the ISTL mark is the last line of the main window, centered.
+Brief notices now appear centered over the main area instead of the whole window. Files:
+crates/esp/src/main.rs.
+
+2026-12-19 Shared folders and Mirror syncs keep everything Oortery writes in one hidden `.oortery`
+folder inside the folder itself (archives, the updater note, rclone bisync's access marker), never
+beside it. Daily snapshots go to one hidden `.oortery/restic` at the top of the copy of record (or
+its bucket), shown with a switch on the first-run preview before anything is created. A folder
+whose own `.oortery` holds the person's files is refused with a plain message. A Mirror that picks
+files with include rules is refused rather than run without its archive. Files:
+crates/esp-core/src/cloudlink.rs, shared.rs, sharedcfg.rs, updater.rs, firstrun.rs, jobs.rs,
+engine.rs, crates/esp-core/tests/cloudlink_rclone.rs, crates/esp-core/tests/updater_both_engines.rs,
+crates/esp/src/shared.rs, docs/shared-folders.md.
+
 2026-12-19 Shared folders: one folder kept the same on every device through the bundled Syncthing
 engine and in step with every chosen cloud through rclone bisync, run by one computer at a time
 (handover with one click). A folder that already has files joins without publishing or reverting

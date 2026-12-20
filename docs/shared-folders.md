@@ -19,27 +19,37 @@ file in formats you can read without Oortery.
 
 ## What is kept, and where
 
+Everything Oortery writes for a folder lives in one hidden folder, `.oortery`, inside that folder, on
+your computer and in each cloud. Nothing is placed beside your folder or anywhere else, with one
+exception you see and choose on the first run: the daily snapshots (below).
+
 | What | Where | How long |
 |---|---|---|
-| Files replaced or deleted in a cloud | `<cloud folder's parent>/.oortery-archive/<folder>/<YYYY-MM-DD_HHMMSS>/` on that cloud | 30 days |
-| Files replaced or deleted on this computer by a cloud run, or set aside on the first run | `<folder's parent>/.oortery-archive/<folder>/<YYYY-MM-DD_HHMMSS>/` | 30 days |
+| Files replaced or deleted in a cloud | `<cloud folder>/.oortery/archive/<YYYY-MM-DD_HHMMSS>/` | 30 days |
+| Files replaced or deleted on this computer by a cloud run, or set aside on the first run | `<folder>/.oortery/archive/<YYYY-MM-DD_HHMMSS>/` | 30 days |
 | Versions of files received from other devices | Syncthing's `.stversions` inside the folder (staggered) | 30 days |
-| Daily snapshots (when turned on) | a restic repository at `<record's parent>/.oortery-restic/<folder>` on the copy of record | 30 daily, then 52 weekly |
+| Daily snapshots (when turned on) | a restic repository at `.oortery/restic/<folder>-<8 hex>` at the top of the copy of record's storage, or at the top of its bucket on bucket storage. Kept apart from the folder so deleting the folder cannot take its history. If the copy of record is a whole bucket there is no place outside it, so they would sit in its `.oortery/restic`; the first run says so and leaves them off unless you turn them on. | 30 daily, then 52 weekly |
 
 Every archive folder is a plain copy of the files, at the same paths they had. To bring one back,
 copy it into place. A restic snapshot restores with stock `restic`, using the key on the recovery
 sheet saved when the snapshots were set up.
 
-## Files Oortery writes next to your data
+## Files Oortery writes inside your folder
 
-- `.oortery-archive/<folder>/updater.json` on each cloud: which computer updates that cloud.
+- `.oortery/updater.json` in each cloud folder: which computer updates that cloud.
   Plain JSON: `device_id`, `device_name`, `token`, `since` and `last_ok` (Unix seconds).
-- `RCLONE_TEST` inside the folder on each side: an empty marker rclone `bisync` uses to make sure
-  both sides are really reachable before it changes anything. Syncthing does not share it.
-- `.stignore` inside the folder: Oortery adds `*.partial`, `RCLONE_TEST` and `.oortery-archive`
-  and keeps any lines you already have.
+- `.oortery/oortery-check` on each side: an empty marker rclone `bisync` uses (`--check-access`,
+  `--check-filename`) to make sure both sides are really reachable before it changes anything.
+- `.oortery/archive/`: the dated archives above.
+- `.stignore` in the folder: Oortery adds `*.partial` and `/.oortery` and keeps any lines you already
+  have, so `.oortery` never travels between devices. Only the `.oortery` at the top of the folder is
+  Oortery's: a `.oortery` folder of your own deeper inside is synced like any other file.
 - bisync's own listings (rclone's documented format) live in Oortery's data folder,
   `~/.local/share/oortery/shared/<id>/`, not next to your data.
+
+If the top of your folder already has a `.oortery` folder with your own files in it, Oortery stops
+and asks you to rename it. Test builds before this layout wrote `.oortery-archive`, `.oortery-restic`
+and `RCLONE_TEST` files; Oortery never deletes them, and you can remove them by hand.
 
 ## Safety
 

@@ -61,7 +61,7 @@ pub fn page() -> SharedPage {
     sub.add_css_class("dim");
     sub.set_xalign(0.0);
     sub.set_wrap(true);
-    col.append(&heading);
+    col.append(&crate::help::heading(&heading, &crate::help::SHARED));
     col.append(&sub);
     let new_btn = gtk::Button::with_label("New shared folder");
     new_btn.add_css_class("suggested-action");
@@ -821,6 +821,9 @@ pub fn new_dialog(ui: &Rc<Ui>) {
         if let Err(e) = f.validate() {
             return u.error(&format!("{e}"));
         }
+        if let Err(e) = sharedcfg::check_own_folder(std::path::Path::new(&f.local_path)) {
+            return u.error(&format!("{e}"));
+        }
         dlg.close();
         let fc = f.clone();
         with_engine(&u, move |u, d| {
@@ -891,13 +894,15 @@ fn first_run_dialog(ui: &Rc<Ui>, id: &str) {
             sharedcfg::ensure_access_markers(&port, &fc)?;
             let links = sharedcfg::links_for(&fc, &caps, &stamp)?;
             let p = esp_core::firstrun::preview(&port, &links[0].0)?;
-            Ok((p, stamp))
+            // Where daily snapshots would go, shown before anything is created.
+            let place = sharedcfg::snapshot_place(&port, &fc)?;
+            Ok((p, place, stamp))
         })();
         let _ = tx.send_blocking(r.map_err(|e| format!("{e:#}")));
     });
     let u = ui.clone();
     glib::spawn_future_local(async move {
-        let (p, stamp) = match rx.recv().await {
+        let (p, place, stamp) = match rx.recv().await {
             Ok(Ok(x)) => x,
             Ok(Err(e)) => {
                 return set_status(&u, &f.id, &format!("Cannot start: {}", first_line(&e)))
@@ -905,11 +910,17 @@ fn first_run_dialog(ui: &Rc<Ui>, id: &str) {
             Err(_) => return,
         };
         set_status(&u, &f.id, "First run needed");
-        present_preview(&u, f, p, stamp);
+        present_preview(&u, f, p, place, stamp);
     });
 }
 
-fn present_preview(ui: &Rc<Ui>, f: SharedFolder, p: esp_core::firstrun::Preview, stamp: String) {
+fn present_preview(
+    ui: &Rc<Ui>,
+    f: SharedFolder,
+    p: esp_core::firstrun::Preview,
+    place: sharedcfg::SnapshotPlace,
+    stamp: String,
+) {
     let record = f
         .clouds_in_order()
         .first()
@@ -966,6 +977,29 @@ fn present_preview(ui: &Rc<Ui>, f: SharedFolder, p: esp_core::firstrun::Preview,
         scroll.set_child(Some(&list));
         body.append(&scroll);
     }
+    // Daily snapshots: say exactly where they will be kept before anything is created, and let the
+    // person decline (rev 6.7.2). Inside the folder only when the copy of record is a whole bucket.
+    let snap_list = gtk::ListBox::new();
+    snap_list.add_css_class("boxed-list");
+    snap_list.set_selection_mode(gtk::SelectionMode::None);
+    let mut where_ = if place.inside {
+        format!(
+            "Kept in {} (inside this folder, because this cloud folder is a whole bucket)",
+            place.repo.display()
+        )
+    } else {
+        format!("Kept in {}", place.repo.display())
+    };
+    if place.may_create_bucket {
+        where_.push_str(". On this storage, this may create a new top-level bucket.");
+    }
+    let snap = adw::SwitchRow::builder()
+        .title("Daily snapshots (30 daily, then 52 weekly)")
+        .subtitle(glib::markup_escape_text(&where_).as_str())
+        .active(f.snapshots && !place.inside)
+        .build();
+    snap_list.append(&snap);
+    body.append(&snap_list);
     let dialog = adw::AlertDialog::new(Some(&format!("First run for \"{}\"", f.label)), None);
     dialog.set_extra_child(Some(&body));
     dialog.add_response("cancel", "Not now");
@@ -982,7 +1016,16 @@ fn present_preview(ui: &Rc<Ui>, f: SharedFolder, p: esp_core::firstrun::Preview,
             .filter(|(_, c)| !c.is_active())
             .map(|(n, _)| n.clone())
             .collect();
-        start_first_run(&u, f.clone(), aside, stamp.clone());
+        let mut f = f.clone();
+        if f.snapshots != snap.is_active() {
+            f.snapshots = snap.is_active();
+            let mut all = sharedcfg::load().unwrap_or_default();
+            if let Some(x) = all.iter_mut().find(|x| x.id == f.id) {
+                x.snapshots = f.snapshots;
+            }
+            let _ = sharedcfg::save(&all);
+        }
+        start_first_run(&u, f, aside, stamp.clone());
     });
     dialog.present(Some(&ui.window));
 }
@@ -1013,8 +1056,8 @@ fn start_first_run(ui: &Rc<Ui>, f: SharedFolder, aside: Vec<String>, stamp: Stri
             let mut sheet = None;
             let mut backup = backup;
             if backup.is_none() && fc.snapshots {
-                let (job, s) = sharedcfg::create_snapshot_backup(&fc)?;
-                sheet = Some(s);
+                let (job, s) = sharedcfg::create_snapshot_backup(&port, &fc)?;
+                sheet = s;
                 backup = Some(job);
             }
             if let Some(b) = &backup {

@@ -285,19 +285,42 @@ impl Rcd {
                     );
                 }
             }
-            // Everything a Mirror replaces or deletes is kept in a dated archive beside the destination.
-            let (archive, needs_filter) = job.dst.mirror_archive(&crate::updater::stamp_now());
+            // Everything a Mirror replaces or deletes is kept in a dated archive inside the
+            // destination's hidden `.oortery`, which a filter keeps out of the Mirror itself.
+            let archive = job.dst.mirror_archive(&crate::updater::stamp_now());
             if let Some(obj) = params.as_object_mut() {
                 let cfg = obj
                     .entry("_config")
                     .or_insert_with(|| serde_json::json!({}));
                 cfg["BackupDir"] = serde_json::json!(archive);
-                if needs_filter {
-                    obj.insert(
-                        "_filter".into(),
-                        serde_json::json!({ "FilterRule": ["- /.oortery-archive/**"] }),
+                let filter = obj
+                    .entry("_filter")
+                    .or_insert_with(|| serde_json::json!({}));
+                let includes = filter
+                    .get("FilterRule")
+                    .and_then(|r| r.as_array())
+                    .is_some_and(|r| {
+                        r.iter()
+                            .any(|x| x.as_str().is_some_and(|x| x.starts_with('+')))
+                    })
+                    || filter.get("IncludeRule").is_some()
+                    || filter.get("IncludeFrom").is_some();
+                if includes
+                    || filter.get("FilesFrom").is_some()
+                    || filter.get("FilesFromRaw").is_some()
+                {
+                    anyhow::bail!(
+                        "this Mirror picks which files to include, which rclone cannot combine with \
+                         keeping Oortery's archive inside the destination; use Copy for it instead"
                     );
                 }
+                // Oortery's own folder first: rclone refuses the archive if a person's include rule
+                // came before it.
+                let mut rules = vec![serde_json::json!("- /.oortery/**")];
+                if let Some(old) = filter.get("FilterRule").and_then(|r| r.as_array()) {
+                    rules.extend(old.iter().cloned());
+                }
+                filter["FilterRule"] = serde_json::json!(rules);
             }
         }
         let reply = self.rc(job.mode.rc_command(), params)?;
