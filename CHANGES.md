@@ -5,6 +5,13 @@
 
 ---
 
+2026-12-20 Look and feel: one night-sky palette everywhere. The sidebar is one tone down to its footer, where the
+Evening Star Productions link now sits centered; popups, the main menu, dialogs, notices and tooltips use the
+same deep indigo instead of stock grey; the help popups are a proper card with an accent title and larger text;
+page titles are larger; secondary text is larger and brighter; empty pages show a calmer, roomier row; keyboard
+focus is easier to see. Files: crates/esp/src/main.rs, help.rs, syncs.rs, mounts.rs, backups.rs, peers.rs,
+shared.rs, activity.rs.
+
 2026-12-19 Every page now has a small "i" button beside its heading that explains, in plain words,
 what the page is for and how to use it well (for example, that a big library is best uploaded with a
 Copy sync from an organised folder rather than pasted into a mount). The texts live in one file and

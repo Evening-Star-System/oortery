@@ -270,6 +270,7 @@ fn populate(ui: &Rc<Ui>, daemon: &Rc<esp_core::Syncthingd>) {
     if peers.is_empty() && pending.is_empty() {
         let row = adw::ActionRow::builder()
             .title("No devices yet")
+            .css_classes(["empty-row"])
             .subtitle("Scan this code from your phone, or add a device by its code.")
             .build();
         row.add_prefix(&gtk::Image::from_icon_name("phone-symbolic"));

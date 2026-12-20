@@ -132,11 +132,12 @@ pub fn button(help: &'static Help) -> gtk::MenuButton {
     col.set_margin_start(12);
     col.set_margin_end(12);
     let t = gtk::Label::new(Some(help.title));
-    t.add_css_class("heading");
+    t.add_css_class("help-title");
     t.set_xalign(0.0);
     col.append(&t);
     for p in help.paras {
         let l = gtk::Label::new(Some(p));
+        l.add_css_class("help-text");
         l.set_wrap(true);
         l.set_xalign(0.0);
         l.set_max_width_chars(46);
@@ -150,6 +151,7 @@ pub fn button(help: &'static Help) -> gtk::MenuButton {
     scroll.set_max_content_height(300);
     scroll.set_child(Some(&col));
     let pop = gtk::Popover::new();
+    pop.add_css_class("help-card");
     pop.set_child(Some(&scroll));
     let b = gtk::MenuButton::builder()
         .icon_name("help-about-symbolic")
@@ -167,7 +169,10 @@ pub fn button(help: &'static Help) -> gtk::MenuButton {
 }
 
 /// A page heading with its help button right beside it.
+/// Also gives every page title the same large title style.
 pub fn heading(label: &gtk::Label, help: &'static Help) -> gtk::Box {
+    label.remove_css_class("title-4");
+    label.add_css_class("page-title");
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     row.append(label);
     row.append(&button(help));

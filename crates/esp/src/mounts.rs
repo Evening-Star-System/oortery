@@ -100,6 +100,7 @@ pub fn refresh(ui: &Rc<Ui>) {
     if remotes.is_empty() {
         let row = adw::ActionRow::builder()
             .title("No remotes to mount")
+            .css_classes(["empty-row"])
             .subtitle("Connect a cloud first, then mount it here.")
             .build();
         row.add_prefix(&gtk::Image::from_icon_name("folder-symbolic"));

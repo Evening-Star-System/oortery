@@ -93,6 +93,7 @@ pub fn refresh(ui: &Rc<Ui>) {
     if folders.is_empty() {
         let row = adw::ActionRow::builder()
             .title("No shared folders yet")
+            .css_classes(["empty-row"])
             .subtitle(
                 "Pick a folder (for example a Cryptomator vault), your devices and your clouds.",
             )

@@ -596,6 +596,7 @@ pub fn start_polling(ui: &Rc<Ui>) {
             if empty && ph.is_none() {
                 let row = adw::ActionRow::builder()
                     .title("Nothing moving right now")
+                    .css_classes(["empty-row"])
                     .subtitle("Run a sync and watch it flow here.")
                     .build();
                 row.add_prefix(&gtk::Image::from_icon_name("weather-clear-night-symbolic"));

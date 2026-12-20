@@ -167,6 +167,7 @@ pub fn refresh(ui: &Rc<Ui>) {
     if jobs.is_empty() {
         let row = adw::ActionRow::builder()
             .title("No backups yet")
+            .css_classes(["empty-row"])
             .subtitle("Create a backup to keep versioned, restorable history.")
             .build();
         row.add_prefix(&gtk::Image::from_icon_name("drive-harddisk-symbolic"));

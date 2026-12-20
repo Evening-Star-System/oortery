@@ -213,6 +213,7 @@ pub fn refresh(ui: &Rc<Ui>) {
     if remotes.is_empty() {
         let row = adw::ActionRow::builder()
             .title("No remotes yet")
+            .css_classes(["empty-row"])
             .subtitle("Click + to connect your first backend.")
             .build();
         row.add_prefix(&gtk::Image::from_icon_name("network-server-symbolic"));
@@ -422,6 +423,19 @@ fn load_css() {
         @define-color accent_bg_color #6d5cf0;
         @define-color accent_fg_color #ffffff;
 
+        /* One night sky everywhere: libadwaita's named colours (1.5) recoloured once, so the
+           sidebar, popups, dialogs and cards all belong to the same palette, never stock grey. */
+        @define-color sidebar_bg_color #100e20;
+        @define-color sidebar_backdrop_color #100e20;
+        @define-color sidebar_fg_color #ecebf5;
+        @define-color headerbar_bg_color #120f24;
+        @define-color headerbar_backdrop_color #120f24;
+        @define-color popover_bg_color #1c1836;
+        @define-color popover_fg_color #eeecfa;
+        @define-color dialog_bg_color #161330;
+        @define-color dialog_fg_color #eeecfa;
+        @define-color card_bg_color alpha(#ffffff, 0.04);
+
         /* The whole app sits in a night sky: a deep indigo-violet base with a soft glow
            bleeding down from the top, so every page feels celestial, not just the hero. */
         window {
@@ -429,7 +443,42 @@ fn load_css() {
           background-image: radial-gradient(900px 520px at 50% -8%, alpha(#312a66, 0.70), transparent 72%),
                             radial-gradient(1100px 560px at 50% 112%, alpha(#2a1f4d, 0.45), transparent 70%);
         }
-        .navigation-sidebar { background: alpha(#0a0916, 0.55); }
+        /* The whole sidebar column is one tone, footer included. */
+        .navigation-sidebar { background: transparent; }
+        .maker-link { font-size: 0.85rem; opacity: 0.85; padding: 4px 10px; }
+        .maker-link:hover { opacity: 1; }
+
+        /* Page titles: large and clear (Apple's large-title idea, GNOME title scale). */
+        .page-title { font-size: 1.55rem; font-weight: 800; letter-spacing: -0.01em; }
+
+        /* Secondary text one step larger and brighter, for older eyes. */
+        row .subtitle { font-size: 0.92rem; opacity: 0.78; }
+
+        /* Help popups: a deep indigo card with a soft periwinkle edge. */
+        popover > contents { border-radius: 14px; }
+        popover.help-card > contents {
+          background: linear-gradient(to bottom, #241e48, #1a1634);
+          border: 1px solid alpha(@accent_color, 0.28);
+          border-radius: 16px;
+          box-shadow: 0 10px 36px alpha(#000000, 0.55), 0 0 0 1px alpha(#000000, 0.25);
+        }
+        popover.help-card > arrow { background: #241e48; border-color: alpha(@accent_color, 0.28); }
+        .help-title { color: @accent_color; font-weight: 800; font-size: 1.12rem; }
+        .help-text { font-size: 1.0rem; line-height: 1.35; color: #e8e6f6; }
+
+        /* Notices and tooltips in the same sky. */
+        toast { background: #221d44; color: #f2f0fc; border: 1px solid alpha(@accent_color, 0.25);
+                border-radius: 14px; box-shadow: 0 8px 28px alpha(#000000, 0.5); }
+        tooltip.background { background: #221d44; color: #f2f0fc;
+                             border: 1px solid alpha(@accent_color, 0.22); border-radius: 10px; }
+
+        /* Keyboard focus is easy to see. */
+        *:focus-visible { outline-color: alpha(@accent_color, 0.8); }
+
+        /* Empty pages look intentional: a calm, roomier row with a tinted icon. */
+        row.empty-row { min-height: 72px; }
+        row.empty-row image { color: @accent_color; -gtk-icon-size: 24px; }
+        row.empty-row label.title { font-weight: 700; }
         headerbar { background: alpha(#0c0a18, 0.72); box-shadow: none; }
 
         .hero { border-radius: 18px; }
@@ -692,15 +741,17 @@ fn build_ui(app: &adw::Application) {
         "https://productions.eveningstar.app",
         "Evening Star Productions",
     );
-    maker.set_halign(gtk::Align::Start);
-    maker.add_css_class("caption");
-    maker.add_css_class("dim");
-    maker.set_margin_start(6);
+    maker.set_halign(gtk::Align::Center);
+    maker.add_css_class("maker-link");
     let maker_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    maker_bar.set_size_request(-1, 34);
-    maker_bar.set_valign(gtk::Align::Center);
+    maker_bar.set_size_request(-1, 40);
+    maker_bar.set_halign(gtk::Align::Fill);
+    maker_bar.set_hexpand(true);
+    maker.set_hexpand(true);
     maker_bar.append(&maker);
     sidebar.add_bottom_bar(&maker_bar);
+    // Flat, so the footer shows the sidebar's own colour instead of libadwaita's raised bar colour.
+    sidebar.set_bottom_bar_style(adw::ToolbarStyle::Flat);
 
     let content_header = adw::HeaderBar::new();
     // Sidebar toggle, shown only when the window is narrow enough that the sidebar collapses into an
