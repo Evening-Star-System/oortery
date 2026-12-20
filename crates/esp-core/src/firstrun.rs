@@ -5,7 +5,7 @@
 //! resync so bisync has its listings), then a check of every cloud. The device snapshot (restic) is
 //! taken by the caller before any of this, with the existing backup engine.
 
-use crate::cloudlink::{Link, Resync, FILTER_LINES};
+use crate::cloudlink::{Link, Mode, Resync, FILTER_LINES};
 use anyhow::{Context, Result};
 use serde_json::json;
 
@@ -87,8 +87,8 @@ pub struct FirstRunReport {
 /// moved into the local archive (`stamp`), never deleted. Every rclone call carries the same filters.
 pub fn run_first(
     rcd: &dyn crate::engine::RcApi,
-    record: &Link,
-    others: &[Link],
+    (record, record_mode): (&Link, Mode),
+    others: &[(Link, Mode)],
     set_aside: &[String],
     stamp: &str,
 ) -> Result<FirstRunReport> {
@@ -100,28 +100,44 @@ pub fn run_first(
         moved.push(rel.clone());
     }
 
-    // The record first: newer wins (path2 = the record where it has no modtime); losers archived.
-    rcd.rc_call(
-        "sync/bisync",
-        record.bisync_params(Some(Resync::Record), false, None),
-    )
-    .context("first run with the copy of record")?;
+    match record_mode {
+        // The record first: newer wins (path2 = the record where it has no modtime); losers archived.
+        Mode::TwoWay => {
+            rcd.rc_call(
+                "sync/bisync",
+                record.bisync_params(Some(Resync::Record), false, None),
+            )
+            .context("first run with the copy of record")?;
+        }
+        // Design step 8, Copy only record (A29): bring down everything newer or missing, keeping
+        // what it replaces in the local archive; then send this folder up the Copy only way (never
+        // over a newer file there). bisync is never used, so no access marker is needed there.
+        Mode::CopyOnly => {
+            rcd.rc_call("sync/copy", record.copy_down_params())
+                .context("first run with the copy of record (bringing it down)")?;
+            rcd.rc_call("sync/sync", record.copy_only_params(false))
+                .context("first run with the copy of record (sending this folder up)")?;
+        }
+    }
 
     // Every other cloud: make it match this folder (its extra or older files go to ITS archive, so
-    // nothing long deleted comes back), then resync to create bisync's listings.
-    for link in others {
+    // nothing long deleted comes back), then, for Two-way, resync to create bisync's listings. A
+    // Copy only cloud gets no resync (design step 8).
+    for (link, mode) in others {
         rcd.rc_call("sync/sync", link.copy_only_params_plain(false))
             .with_context(|| format!("bringing {} up to date", link.cloud))?;
-        rcd.rc_call(
-            "sync/bisync",
-            link.bisync_params(Some(Resync::Other), false, None),
-        )
-        .with_context(|| format!("first run with {}", link.cloud))?;
+        if *mode == Mode::TwoWay {
+            rcd.rc_call(
+                "sync/bisync",
+                link.bisync_params(Some(Resync::Other), false, None),
+            )
+            .with_context(|| format!("first run with {}", link.cloud))?;
+        }
     }
 
     // b2: check every cloud; anything still differing is listed with both versions kept.
     let mut still = Vec::new();
-    for link in std::iter::once(record).chain(others.iter()) {
+    for link in std::iter::once(record).chain(others.iter().map(|(l, _)| l)) {
         let rep = crate::updater::verify(rcd, link)?;
         if !rep.differ.is_empty() {
             still.push((link.cloud.clone(), rep.differ));

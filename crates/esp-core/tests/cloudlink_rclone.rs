@@ -459,6 +459,7 @@ fn archive_purge_removes_only_old_dated_folders_never_the_lease() {
 
 #[test]
 fn first_run_on_the_owners_case_loses_nothing_and_revives_nothing() {
+    use esp_core::cloudlink::Mode;
     use esp_core::firstrun::{preview, run_first};
     if !rclone_ok() {
         eprintln!("rclone 1.76 not on PATH; skipping");
@@ -509,8 +510,8 @@ fn first_run_on_the_owners_case_loses_nothing_and_revives_nothing() {
 
     let rep = run_first(
         &e.rcd,
-        &record,
-        &[other_link],
+        (&record, Mode::TwoWay),
+        &[(other_link, Mode::TwoWay)],
         &["long-deleted.c9r".into()],
         "first",
     )
@@ -709,5 +710,52 @@ fn oorterys_own_files_stay_inside_the_folder() {
         read(&e.cloud.join("sub/.oortery/mine.txt")),
         b"person's own v2"
     );
+    let _ = std::fs::remove_dir_all(&e.root);
+}
+
+/// Owner-found 2026-12-20 (Proton set to Copy only as the copy of record): the first run must not
+/// use bisync for a Copy only record (it has no access marker there, by design, so bisync's check
+/// aborted). Design step 8 / A29: bring down what is newer or missing (keeping what it replaces in
+/// the local archive), then send this folder up; nothing deleted, no marker needed in the cloud.
+#[test]
+fn a_copy_only_record_first_run_copies_down_then_up_without_bisync() {
+    use esp_core::cloudlink::Mode;
+    use esp_core::firstrun::run_first;
+    if !rclone_ok() {
+        eprintln!("rclone 1.76 not on PATH; skipping");
+        return;
+    }
+    let e = Env::new("copyonly");
+    // A Copy only cloud never gets Oortery's access marker.
+    std::fs::remove_file(e.cloud.join(".oortery/oortery-check")).unwrap();
+    write_at(&e.cloud.join("doc.c9r"), b"record newer", 60);
+    write_at(&e.cloud.join("rec-only.c9r"), b"r", 60);
+    write_at(&e.local.join("doc.c9r"), b"device older", 9000);
+    write_at(&e.local.join("new-work.c9r"), b"w", 30);
+
+    let rep = run_first(
+        &e.rcd,
+        (&e.link("first"), Mode::CopyOnly),
+        &[],
+        &[],
+        "first",
+    )
+    .unwrap();
+    assert!(rep.still_differ.is_empty(), "{:?}", rep.still_differ);
+    for side in [&e.local, &e.cloud] {
+        assert_eq!(read(&side.join("doc.c9r")), b"record newer", "{side:?}");
+        assert_eq!(read(&side.join("rec-only.c9r")), b"r", "{side:?}");
+        assert_eq!(read(&side.join("new-work.c9r")), b"w", "{side:?}");
+    }
+    assert_eq!(
+        read(&e.local.join(".oortery/archive/first/doc.c9r")),
+        b"device older",
+        "the replaced device version is kept in the local archive"
+    );
+    assert!(
+        !e.cloud.join(".oortery/oortery-check").exists(),
+        "no access marker was needed or placed in the Copy only cloud"
+    );
+    drop(e.rcd);
     let _ = std::fs::remove_dir_all(&e.root);
 }

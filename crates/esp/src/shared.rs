@@ -1113,14 +1113,23 @@ fn start_first_run(ui: &Rc<Ui>, f: SharedFolder, aside: Vec<String>, stamp: Stri
             }
             let caps = |fs: &str| esp_core::cloudlink::caps_at(&port, fs);
             let links = sharedcfg::links_for(&fc, &caps, &stamp)?;
-            let (record, others): (Vec<_>, Vec<_>) =
-                links.into_iter().enumerate().partition(|(i, _)| *i == 0);
-            let record = &record[0].1 .0;
-            let others: Vec<_> = others.into_iter().map(|(_, (l, _, _))| l).collect();
-            let rep = esp_core::firstrun::run_first(&port, record, &others, &aside, &stamp)?;
+            let mut links = links.into_iter().map(|(l, m, _)| (l, m));
+            let (record, record_mode) = links
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("this folder has no copy of record"))?;
+            let others: Vec<_> = links.collect();
+            let rep = esp_core::firstrun::run_first(
+                &port,
+                (&record, record_mode),
+                &others,
+                &aside,
+                &stamp,
+            )?;
             // Take the lease for every cloud so this computer is the updater.
             let scratch = sharedcfg::state_dir(&fc.id)?.join("scratch");
-            let all: Vec<_> = std::iter::once(record.clone()).chain(others).collect();
+            let all: Vec<_> = std::iter::once(record)
+                .chain(others.into_iter().map(|(l, _)| l))
+                .collect();
             for r in esp_core::updater::hand_over(
                 &port,
                 &all,

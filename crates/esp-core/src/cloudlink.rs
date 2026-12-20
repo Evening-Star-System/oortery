@@ -197,6 +197,23 @@ impl Link {
 }
 
 impl Link {
+    /// `sync/copy` from a Copy only copy of record down to this folder, in its first run: brings
+    /// down what is missing here, and (where the cloud keeps real modtimes) what is newer there;
+    /// anything it replaces here goes to the local archive. Never deletes.
+    pub fn copy_down_params(&self) -> Value {
+        let mut cfg = json!({ "BackupDir": self.local_archive });
+        if self.caps.modtime {
+            cfg["UpdateOlder"] = json!(true);
+        }
+        json!({
+            "srcFs": self.cloud,
+            "dstFs": self.local,
+            "createEmptySrcDirs": true,
+            "_config": cfg,
+            "_filter": { "FilterRule": FILTER_LINES },
+        })
+    }
+
     /// `sync/sync` making the cloud match this folder exactly (no `--update`), with the cloud's
     /// replaced or extra files moved to its archive. Used once, in the first run, for clouds that
     /// are not the record, after the folder already matches the record.

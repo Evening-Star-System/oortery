@@ -5,6 +5,12 @@
 
 ---
 
+2026-12-20 Shared folders: a copy of record set to Copy only now has its first run done the Copy only way, as
+designed: newer or missing files come down (anything replaced here is kept in the archive), then this folder is
+sent up. Before, it was run two-way, and the two-way safety check stopped it at once because a Copy only cloud
+never holds the check file. Other Copy only clouds no longer get a two-way setup step either. Files:
+crates/esp-core/src/firstrun.rs, cloudlink.rs, crates/esp/src/shared.rs, crates/esp-core/tests/cloudlink_rclone.rs.
+
 2026-12-20 Shared folders: daily snapshots never adopt a snapshot store left by an earlier setup. Before, Oortery
 made a fresh key for it, so the snapshot before the first run failed with "password was not accepted" and the new
 recovery sheet could not open the store; now it stops with a plain next step and keeps no key or sheet. The
