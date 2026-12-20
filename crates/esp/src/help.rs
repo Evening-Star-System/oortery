@@ -93,8 +93,8 @@ pub const PEERS: Help = Help {
         "To add your phone, install a Syncthing app on it and scan the code shown here. To add \
          another computer, share this computer\u{2019}s code with it. Only devices you approve can \
          connect.",
-        "Out of the box, devices find each other on your home network. Reaching them from anywhere \
-         else is a setting you choose to turn on.",
+        "For now, devices find each other only when they are on the same home network (the same \
+         Wi-Fi or wired network). Connecting while you are away from home is not available yet.",
         "Once devices are paired, share a folder between them on the Shared folders page.",
     ],
 };
