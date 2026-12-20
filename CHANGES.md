@@ -5,6 +5,22 @@
 
 ---
 
+2026-12-20 Shared folders: daily snapshots never adopt a snapshot store left by an earlier setup. Before, Oortery
+made a fresh key for it, so the snapshot before the first run failed with "password was not accepted" and the new
+recovery sheet could not open the store; now it stops with a plain next step and keeps no key or sheet. The
+check that a folder's ".oortery" holds only Oortery's own files now runs before every update, not only the first
+run. A backup that covers a folder is matched by whole path parts, and a failed first-run snapshot names its
+backup. Files: crates/esp-core/src/backups.rs, sharedcfg.rs, lib.rs, crates/esp/src/shared.rs.
+
+2026-12-20 The problem log now says when shared folders start and when each one is up to date, finished its
+first run, or could not run because the engine was down, so a quiet log no longer looks the same as nothing
+having run. Good runs are logged at most once an hour per folder, so they never push problems out of the log.
+Files: crates/esp-core/src/sharedcfg.rs, crates/esp/src/shared.rs.
+
+2026-12-20 The ISTL mark at the bottom of the window is now a link to the founding principles of Evening Star
+(In service to Life), in the same quiet style as the maker link, on the same baseline. Files:
+crates/esp/src/main.rs.
+
 2026-12-20 Look and feel: one night-sky palette everywhere. The sidebar is one tone down to its footer, where the
 Evening Star Productions link now sits centered; popups, the main menu, dialogs, notices and tooltips use the
 same deep indigo instead of stock grey; the help popups are a proper card with an accent title and larger text;

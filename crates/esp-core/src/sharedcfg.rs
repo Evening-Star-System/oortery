@@ -345,13 +345,11 @@ pub fn create_snapshot_backup(
     };
     let key = crate::secret::generate_recovery_key();
     crate::backups::save_password(&id, &key)?;
-    crate::backups::init_repo(&job).with_context(|| {
-        format!(
-            "creating the snapshot repository at {} (if one is already there, it belongs to \
-             another folder or an earlier setup; Oortery never reuses or overwrites it)",
-            job.repo.display()
-        )
-    })?;
+    if let Err(e) = crate::backups::init_new_repo(&job) {
+        // Nothing was set up: drop the key so no job or sheet ever points at it.
+        crate::backups::delete_password(&id);
+        return Err(e);
+    }
     let sheet = crate::backups::write_recovery_sheet(&job.name, &job.repo.restic_repo(), &key)?;
     jobs.push(job.clone());
     crate::backups::save_backups(&jobs)?;
@@ -400,6 +398,11 @@ pub fn check_own_folder_cloud(rcd: &dyn crate::engine::RcApi, fs: &str) -> Resul
         "operations/list",
         serde_json::json!({ "fs": fs, "remote": OORTERY_DIR, "opt": { "noModTime": true } }),
     ) else {
+        // A missing `.oortery` lists as an error on most backends; anything else (offline, signed
+        // out) fails the run that follows anyway. Either way there is nothing to check here.
+        crate::diag::info(format!(
+            "{fs}: no \".oortery\" folder listed, so there was nothing of yours to check in it"
+        ));
         return Ok(());
     };
     let names = v
@@ -414,14 +417,21 @@ pub fn check_own_folder_cloud(rcd: &dyn crate::engine::RcApi, fs: &str) -> Resul
     refuse_foreign(fs, &foreign_entries(names))
 }
 
-/// bisync's access check (`checkAccess`, `checkFilename`) needs its marker on both sides of every
-/// Two-way link: place `.oortery/oortery-check` locally and copy it to each Two-way cloud folder.
-/// First makes sure no side's `.oortery` holds the person's own files.
-pub fn ensure_access_markers(rcd: &dyn crate::engine::RcApi, f: &SharedFolder) -> Result<()> {
+/// The rev 6.7 item 8 check on this computer's folder and every cloud folder, run before the first
+/// run and before every update: a `.oortery` holding the person's own files is refused, never skipped.
+pub fn check_every_side(rcd: &dyn crate::engine::RcApi, f: &SharedFolder) -> Result<()> {
     check_own_folder(Path::new(&f.local_path))?;
     for c in &f.clouds {
         check_own_folder_cloud(rcd, &c.fs())?;
     }
+    Ok(())
+}
+
+/// bisync's access check (`checkAccess`, `checkFilename`) needs its marker on both sides of every
+/// Two-way link: place `.oortery/oortery-check` locally and copy it to each Two-way cloud folder.
+/// First makes sure no side's `.oortery` holds the person's own files.
+pub fn ensure_access_markers(rcd: &dyn crate::engine::RcApi, f: &SharedFolder) -> Result<()> {
+    check_every_side(rcd, f)?;
     let dir = Path::new(&f.local_path).join(OORTERY_DIR);
     std::fs::create_dir_all(&dir)?;
     let local = dir.join(ACCESS_MARKER);
@@ -451,6 +461,7 @@ pub fn run_folder(
     if !f.first_run_done {
         bail!("the first run for \"{}\" has not been done yet", f.label);
     }
+    check_every_side(rcd, f)?;
     let stamp = crate::updater::stamp_now();
     let caps = |fs: &str| crate::cloudlink::caps_at(rcd, fs);
     let mut links = links_for(f, &caps, &stamp)?;
@@ -468,6 +479,38 @@ pub fn run_folder(
         .map(|(l, _, _)| l.cloud.clone())
         .zip(outcomes)
         .collect())
+}
+
+/// Keeps the problem log honest under load (openspec shared-folder-run-log): a good update is logged
+/// the first time after start or after a problem, then at most once an hour per folder, so success
+/// lines never push error lines out of the log. A new problem state is logged once, not every run.
+#[derive(Default)]
+pub struct RunLogGate {
+    /// Folder id -> (last state was good, when a line was last written, seconds).
+    seen: std::collections::HashMap<String, (bool, i64)>,
+}
+
+impl RunLogGate {
+    const HOUR: i64 = 3600;
+
+    /// True when this good run should write its "up to date" line.
+    pub fn ok_due(&mut self, id: &str, now: i64) -> bool {
+        let due = match self.seen.get(id) {
+            Some(&(true, at)) => now - at >= Self::HOUR,
+            _ => true,
+        };
+        if due {
+            self.seen.insert(id.to_string(), (true, now));
+        }
+        due
+    }
+
+    /// True when the folder moves into a problem state it was not already in.
+    pub fn problem_due(&mut self, id: &str, now: i64) -> bool {
+        let due = !matches!(self.seen.get(id), Some(&(false, _)));
+        self.seen.insert(id.to_string(), (false, now));
+        due
+    }
 }
 
 #[cfg(test)]
@@ -579,6 +622,109 @@ mod tests {
         assert!(e.contains("notes.txt"), "{e}");
         assert!(check_own_folder(&d.join("missing")).is_ok());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A storage that lists a real directory the way rclone's `operations/list` does (names only),
+    /// standing in for a bare bucket list whose top level is the bucket names.
+    struct DirList(PathBuf);
+
+    impl crate::engine::RcApi for DirList {
+        fn rc_call(&self, command: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+            assert_eq!(command, "operations/list");
+            let fs = params["fs"].as_str().unwrap_or_default();
+            let (_, path) = fs.split_once(':').unwrap_or(("", fs));
+            let dir = self
+                .0
+                .join(path)
+                .join(params["remote"].as_str().unwrap_or_default());
+            let list: Vec<serde_json::Value> = std::fs::read_dir(&dir)?
+                .filter_map(|e| e.ok())
+                .map(|e| serde_json::json!({ "Name": e.file_name().to_string_lossy() }))
+                .collect();
+            Ok(serde_json::json!({ "list": list }))
+        }
+    }
+
+    /// shared-folder-run-log R1 and R5: a day of 2-minute good updates writes at most 25 lines, a good
+    /// run right after a problem always writes, and a problem state writes once.
+    #[test]
+    fn run_log_gate_bounds_success_lines() {
+        let mut g = RunLogGate::default();
+        let mut lines = 0;
+        for i in 0..(24 * 30) {
+            if g.ok_due("oort-test", i * 120) {
+                lines += 1;
+            }
+        }
+        assert!((24..=25).contains(&lines), "{lines}");
+        let t = 24 * 3600;
+        assert!(g.problem_due("oort-test", t));
+        assert!(!g.problem_due("oort-test", t + 120));
+        assert!(g.ok_due("oort-test", t + 240));
+        assert!(!g.ok_due("oort-test", t + 360));
+        assert!(g.ok_due("oort-other", t + 360));
+    }
+
+    /// Rev 6.7.3 item 8: the check runs before every update too, on this computer's folder and on
+    /// every cloud folder, so a `.oortery` that gained the person's own files since the first run is
+    /// refused before any sync, never silently left out.
+    #[test]
+    fn every_side_is_checked_before_an_update() {
+        let root = std::env::temp_dir().join(format!("oort-sides-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut f = folder();
+        f.local_path = root.join("local").display().to_string();
+        std::fs::create_dir_all(root.join("local/.oortery")).unwrap();
+        std::fs::create_dir_all(root.join("Backups/Vault/.oortery/archive")).unwrap();
+        std::fs::create_dir_all(root.join("Vault")).unwrap();
+        let rcd = DirList(root.clone());
+        assert!(check_every_side(&rcd, &f).is_ok());
+        std::fs::write(root.join("Backups/Vault/.oortery/mine.txt"), b"x").unwrap();
+        let e = check_every_side(&rcd, &f).unwrap_err().to_string();
+        assert!(e.contains("mine.txt"), "{e}");
+        std::fs::remove_file(root.join("Backups/Vault/.oortery/mine.txt")).unwrap();
+        std::fs::write(root.join("local/.oortery/diary.txt"), b"x").unwrap();
+        let e = check_every_side(&rcd, &f).unwrap_err().to_string();
+        assert!(e.contains("diary.txt"), "{e}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Rev 6.7.3 item 8 with 1(a): when the copy of record is a whole bucket and the person turned
+    /// snapshots on, the repository sits in that bucket's own `.oortery/restic`. The cloud check that
+    /// runs before the next update must accept it (and still refuse anything of the person's there).
+    #[test]
+    fn a_whole_bucket_record_with_snapshots_passes_the_check_on_the_next_update() {
+        let root = std::env::temp_dir().join(format!("oort-bucket-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let record = CloudCfg {
+            remote: "s3".into(),
+            path: "Photos".into(),
+            copy_only: false,
+            record: true,
+        };
+        let bare_bucket_list = serde_json::json!({ "Root": "", "Features": { "BucketBased": true, "BucketBasedRootOK": true } });
+        let (repo, inside) = snapshot_path_and_inside(&record, &bare_bucket_list);
+        assert!(
+            inside && repo.starts_with("Photos/.oortery/restic/"),
+            "{repo}"
+        );
+        // What the bucket holds after a first run, a snapshot and an update in progress elsewhere.
+        std::fs::create_dir_all(root.join(&repo).join("data")).unwrap();
+        std::fs::write(root.join(&repo).join("config"), b"").unwrap();
+        let own = root.join("Photos/.oortery");
+        std::fs::create_dir_all(own.join("archive/2026-12-19_120000")).unwrap();
+        std::fs::write(own.join(ACCESS_MARKER), b"").unwrap();
+        std::fs::write(own.join("updater.json"), b"{}").unwrap();
+        std::fs::write(own.join("updater.json.a1b2c3d4.partial"), b"").unwrap();
+        let rcd = DirList(root.clone());
+        assert!(check_own_folder_cloud(&rcd, &record.fs()).is_ok());
+        // The person's own file beside them is still refused.
+        std::fs::write(own.join("notes.txt"), b"mine").unwrap();
+        let e = check_own_folder_cloud(&rcd, &record.fs())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("notes.txt") && !e.contains("restic"), "{e}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

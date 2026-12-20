@@ -37,6 +37,8 @@ pub struct SharedState {
     pub watcher: RefCell<Option<esp_core::watch::LiveWatcher>>,
     pub rx: RefCell<Option<std::sync::mpsc::Receiver<String>>>,
     pub started: std::cell::Cell<bool>,
+    /// Bounds the problem-log lines for good runs (openspec shared-folder-run-log).
+    pub log_gate: RefCell<sharedcfg::RunLogGate>,
     /// Rows the person has expanded, kept open across refreshes.
     pub expanded: RefCell<HashSet<String>>,
 }
@@ -245,6 +247,20 @@ pub fn start_service(ui: &Rc<Ui>) {
         return;
     }
     ui.shared.started.set(true);
+    {
+        let all = sharedcfg::load().unwrap_or_default();
+        let watched: Vec<&str> = all
+            .iter()
+            .filter(|f| f.first_run_done)
+            .map(|f| f.id.as_str())
+            .collect();
+        esp_core::diag::info(format!(
+            "shared folders: {} set up, {} watched (first run done): {}",
+            all.len(),
+            watched.len(),
+            watched.join(", ")
+        ));
+    }
     with_engine(ui, |ui, d| {
         let ctl = d.ctl();
         for f in sharedcfg::load().unwrap_or_default() {
@@ -401,6 +417,10 @@ fn plain_problem(e: &str) -> String {
     }
 }
 
+fn now_secs() -> i64 {
+    glib::real_time() / 1_000_000
+}
+
 fn first_line(s: &str) -> String {
     s.lines().next().unwrap_or("").chars().take(160).collect()
 }
@@ -409,7 +429,20 @@ fn first_line(s: &str) -> String {
 fn run_folder(ui: &Rc<Ui>, f: SharedFolder) {
     let rcd = match ui.ensure_rcd() {
         Ok(r) => r,
-        Err(e) => return set_status(ui, &f.id, &format!("Engine not running: {e}")),
+        Err(e) => {
+            if ui
+                .shared
+                .log_gate
+                .borrow_mut()
+                .problem_due(&f.id, now_secs())
+            {
+                esp_core::diag::info(format!(
+                    "shared {}: not updated, the engine is not running: {e}",
+                    f.id
+                ));
+            }
+            return set_status(ui, &f.id, &format!("Engine not running: {e}"));
+        }
     };
     let Some(d) = ui.syncthingd.borrow().as_ref().cloned() else {
         return;
@@ -455,6 +488,13 @@ fn run_folder(ui: &Rc<Ui>, f: SharedFolder) {
                     ) {
                         esp_core::diag::error(format!("shared {}: {c}: {o:?}", f.id));
                     }
+                }
+                if all_ok && u.shared.log_gate.borrow_mut().ok_due(&f.id, now_secs()) {
+                    esp_core::diag::info(format!(
+                        "shared {}: up to date; {}",
+                        f.id,
+                        lines.join("; ")
+                    ));
                 }
                 u.shared.clouds.borrow_mut().insert(f.id.clone(), lines);
                 let when = glib::DateTime::now_local()
@@ -1045,9 +1085,11 @@ fn start_first_run(ui: &Rc<Ui>, f: SharedFolder, aside: Vec<String>, stamp: Stri
         .unwrap_or_default()
         .into_iter()
         .find(|b| {
-            b.sources
-                .iter()
-                .any(|s| f.local_path.starts_with(s.as_str()) || s.starts_with(&f.local_path))
+            b.sources.iter().any(|s| {
+                // Whole path parts, so a backup of "/home/me/Test2" never counts for "Test".
+                let (src, here) = (std::path::Path::new(s), std::path::Path::new(&f.local_path));
+                here.starts_with(src) || src.starts_with(here)
+            })
         });
     set_status(ui, &f.id, "First run in progress\u{2026}");
     let (tx, rx) = async_channel::bounded(1);
@@ -1063,7 +1105,10 @@ fn start_first_run(ui: &Rc<Ui>, f: SharedFolder, aside: Vec<String>, stamp: Stri
             }
             if let Some(b) = &backup {
                 esp_core::backups::run_backup(b, |_| {}).map_err(|e| {
-                    anyhow::anyhow!("the snapshot before the first run failed: {e:#}")
+                    anyhow::anyhow!(
+                        "the snapshot before the first run (backup \"{}\") failed: {e:#}",
+                        b.name
+                    )
                 })?;
             }
             let caps = |fs: &str| esp_core::cloudlink::caps_at(&port, fs);
@@ -1121,6 +1166,7 @@ fn start_first_run(ui: &Rc<Ui>, f: SharedFolder, aside: Vec<String>, stamp: Stri
                         rep.still_differ.iter().map(|(_, v)| v.len()).sum::<usize>()
                     )
                 };
+                esp_core::diag::info(format!("shared {}: first run done ({msg})", f.id));
                 set_status(&u, &f.id, &msg);
                 start_service(&u);
             }

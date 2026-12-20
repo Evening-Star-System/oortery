@@ -339,6 +339,28 @@ pub fn init_repo(job: &BackupJob) -> Result<()> {
     bail!("restic init failed: {}", err.trim());
 }
 
+/// Create a repository that must be new (a Shared folder's snapshots). Unlike `init_repo`, a
+/// repository already at that place is refused, never adopted: Oortery's fresh key cannot open
+/// it, and a recovery sheet with that key would not open the person's existing snapshots.
+pub fn init_new_repo(job: &BackupJob) -> Result<()> {
+    let out = restic_cmd(job)?
+        .arg("init")
+        .output()
+        .context("running restic init")?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    if err.contains("already initialized") || err.contains("already exists") {
+        bail!(
+            "A snapshot store from an earlier setup is already at {}, locked with its own key. \
+             Turn daily snapshots off, or remove that store, then start again.",
+            job.repo.display()
+        );
+    }
+    bail!("restic init failed: {}", err.trim());
+}
+
 /// Remove stale locks from the repo (restic only removes locks whose owning process is
 /// gone or long expired, so this is safe to call even if another backup is running). This
 /// is the recovery for the documented "repository is already locked" wedge: a backend 429
@@ -893,6 +915,44 @@ mod tests {
         assert!(body.contains("/mnt/backups/photos"), "{body}");
         assert!(body.contains("My Photos"), "{body}");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Owner-found 2026-12-20: a Shared folder's snapshot store left by an earlier setup was
+    /// "initialised" again with a fresh key (restic says "config file already exists"), so the
+    /// next snapshot failed with a wrong password and the new recovery sheet could not open it.
+    /// `init_new_repo` must refuse the existing store; `init_repo` keeps adopting it.
+    #[test]
+    fn a_new_snapshot_store_never_adopts_one_already_there() {
+        if restic_path().is_none() {
+            eprintln!("restic not installed; skipping");
+            return;
+        }
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("esp-newrepo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::env::set_var("XDG_CONFIG_HOME", base.join("cfg"));
+        let job = |id: &str| BackupJob {
+            id: id.into(),
+            name: id.into(),
+            sources: vec![base.join("data").to_string_lossy().into_owned()],
+            repo: Endpoint::local(base.join("repo").to_string_lossy().into_owned()),
+            excludes: Vec::new(),
+            schedule: Schedule::Manual,
+            last_run: None,
+            at: None,
+            retention: None,
+        };
+        let (first, second) = (job("first"), job("second"));
+        save_password(&first.id, "key-of-the-earlier-setup").unwrap();
+        init_new_repo(&first).expect("a new store is created");
+        save_password(&second.id, "a-fresh-key").unwrap();
+        let e = init_new_repo(&second).unwrap_err().to_string();
+        assert!(e.contains("already at") && e.contains("its own key"), "{e}");
+        // The general Backups path still adopts an existing store (its password is the person's).
+        init_repo(&second).expect("init_repo adopts an existing store as before");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
