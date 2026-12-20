@@ -38,7 +38,7 @@ pub fn page() -> PeersPage {
     sub.add_css_class("dim");
     sub.set_xalign(0.0);
     sub.set_wrap(true);
-    col.append(&heading);
+    col.append(&crate::help::heading(&heading, &crate::help::PEERS));
     col.append(&sub);
 
     // This device: a QR to scan from a phone, plus the code to copy.

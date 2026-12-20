@@ -38,7 +38,7 @@ pub fn page() -> (
     let sub = gtk::Label::new(Some("What your data is doing right now."));
     sub.add_css_class("dim");
     sub.set_xalign(0.0);
-    titles.append(&heading);
+    titles.append(&crate::help::heading(&heading, &crate::help::ACTIVITY));
     titles.append(&sub);
 
     let speed = gtk::Label::new(None);

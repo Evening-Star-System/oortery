@@ -39,7 +39,7 @@ pub fn page() -> (gtk::Widget, gtk::ListBox, gtk::Button) {
     sub.add_css_class("dim");
     sub.set_xalign(0.0);
     sub.set_wrap(true);
-    titles.append(&heading);
+    titles.append(&crate::help::heading(&heading, &crate::help::SYNCS));
     titles.append(&sub);
     let new_btn = gtk::Button::builder()
         .label("New sync")

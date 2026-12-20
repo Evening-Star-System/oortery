@@ -11,6 +11,7 @@ mod backups;
 mod constellation;
 mod diagnostics;
 mod folder_browser;
+mod help;
 mod lockscreen;
 mod mounts;
 mod notify;
@@ -37,6 +38,8 @@ static START_BACKGROUND: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 pub struct Ui {
     pub window: adw::ApplicationWindow,
     pub toasts: adw::ToastOverlay,
+    /// The window's real content (sidebar + main area), shown once the app is unlocked.
+    pub split: adw::OverlaySplitView,
     pub providers: Vec<esp_core::Provider>,
     pub remotes_list: gtk::ListBox,
     pub remotes_count: gtk::Label,
@@ -684,6 +687,20 @@ fn build_ui(app: &adw::Application) {
     let sidebar = adw::ToolbarView::new();
     sidebar.add_top_bar(&sidebar_header);
     sidebar.set_content(Some(&sidebar_scroll));
+    // The maker, bottom-left under the menu: a plain link to Evening Star Productions.
+    let maker = gtk::LinkButton::with_label(
+        "https://productions.eveningstar.app",
+        "Evening Star Productions",
+    );
+    maker.set_halign(gtk::Align::Start);
+    maker.add_css_class("caption");
+    maker.add_css_class("dim");
+    maker.set_margin_start(6);
+    let maker_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    maker_bar.set_size_request(-1, 34);
+    maker_bar.set_valign(gtk::Align::Center);
+    maker_bar.append(&maker);
+    sidebar.add_bottom_bar(&maker_bar);
 
     let content_header = adw::HeaderBar::new();
     // Sidebar toggle, shown only when the window is narrow enough that the sidebar collapses into an
@@ -752,9 +769,24 @@ fn build_ui(app: &adw::Application) {
         }
     }
 
+    // Brief notices sit over the main area only (not the sidebar), so they center on it.
+    let toasts = adw::ToastOverlay::new();
+    toasts.set_child(Some(&stack));
     let content = adw::ToolbarView::new();
     content.add_top_bar(&content_header);
-    content.set_content(Some(&stack));
+    content.set_content(Some(&toasts));
+    // The ISTL mark: the last line of the main window, centered (standing placement rule).
+    let istl = gtk::Label::new(Some("ISTL"));
+    istl.add_css_class("caption");
+    istl.add_css_class("dim");
+    istl.set_halign(gtk::Align::Center);
+    istl.set_valign(gtk::Align::Center);
+    istl.set_tooltip_text(Some("In service to Life"));
+    let istl_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    istl_bar.set_size_request(-1, 34);
+    istl_bar.set_halign(gtk::Align::Center);
+    istl_bar.append(&istl);
+    content.add_bottom_bar(&istl_bar);
 
     let split = adw::OverlaySplitView::new();
     split.set_sidebar(Some(&sidebar));
@@ -789,9 +821,6 @@ fn build_ui(app: &adw::Application) {
         move |_| r()
     });
 
-    let toasts = adw::ToastOverlay::new();
-    toasts.set_child(Some(&split));
-
     // Reopen at the size the user left it, but never larger than the screen. On a scaled / HiDPI
     // display the logical work area can be well under the saved size, which would push the window
     // bottom (and its buttons) off-screen. Clamp to the monitor geometry (logical px) so the whole
@@ -817,7 +846,7 @@ fn build_ui(app: &adw::Application) {
         .default_height(win_h)
         .width_request(360)
         .height_request(480)
-        .content(&toasts)
+        .content(&split)
         .build();
     if ws.maximized {
         window.maximize();
@@ -840,6 +869,7 @@ fn build_ui(app: &adw::Application) {
     let ui = Rc::new(Ui {
         window: window.clone(),
         toasts,
+        split: split.clone(),
         providers,
         remotes_list,
         remotes_count: ov.remotes,
@@ -911,7 +941,11 @@ fn build_ui(app: &adw::Application) {
     let reveal: Rc<dyn Fn()> = {
         let (ui_r, window_r) = (ui.clone(), window.clone());
         Rc::new(move || {
-            window_r.set_content(Some(&ui_r.toasts));
+            // Swap the lock screen out for the real content; without a lock it is already there.
+            let shown = window_r.content();
+            if shown.as_ref() != Some(ui_r.split.upcast_ref::<gtk::Widget>()) {
+                window_r.set_content(Some(&ui_r.split));
+            }
             refresh(&ui_r);
             syncs::refresh(&ui_r);
             mounts::refresh(&ui_r);
@@ -1202,6 +1236,7 @@ fn overview_page(node_count: &Rc<Cell<usize>>) -> OverviewWidgets {
     health_texts.append(&health_sub);
     health_banner.append(&health_icon);
     health_banner.append(&health_texts);
+    health_banner.append(&help::button(&help::OVERVIEW));
     col.append(&health_banner);
 
     // The living-sky hero: brand and awe, now secondary to the verdict above it.
@@ -1394,7 +1429,7 @@ fn remotes_page() -> (gtk::Widget, gtk::ListBox) {
     list.add_css_class("boxed-list");
     list.set_selection_mode(gtk::SelectionMode::None);
 
-    col.append(&heading);
+    col.append(&help::heading(&heading, &help::REMOTES));
     col.append(&sub);
     col.append(&list);
     scroll.set_child(Some(&col));

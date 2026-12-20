@@ -37,7 +37,7 @@ pub fn page() -> (gtk::Widget, gtk::ListBox) {
     list.add_css_class("boxed-list");
     list.set_selection_mode(gtk::SelectionMode::None);
 
-    col.append(&heading);
+    col.append(&crate::help::heading(&heading, &crate::help::MOUNTS));
     col.append(&sub);
     col.append(&list);
     // Clamp(ScrolledWindow(content)): the clamp takes the window width and SHRINKS to it (so content
