@@ -826,15 +826,21 @@ fn build_ui(app: &adw::Application) {
     let content = adw::ToolbarView::new();
     content.add_top_bar(&content_header);
     content.set_content(Some(&toasts));
-    // The ISTL mark: the last line of the main window, centered (standing placement rule).
-    let istl = gtk::Label::new(Some("ISTL"));
-    istl.add_css_class("caption");
-    istl.add_css_class("dim");
+    // The ISTL mark: the last line of the main window, centered (standing placement rule). It links to
+    // the founding principles, so anyone can read what "In service to Life" means.
+    let istl = gtk::LinkButton::with_label(
+        "https://github.com/Evening-Star-System/orrery/blob/main/founding/FOUNDING.md",
+        "ISTL",
+    );
+    istl.add_css_class("maker-link");
     istl.set_halign(gtk::Align::Center);
     istl.set_valign(gtk::Align::Center);
-    istl.set_tooltip_text(Some("In service to Life"));
+    istl.set_tooltip_text(Some("In service to Life: our founding principles"));
+    istl.update_property(&[gtk::accessible::Property::Label(
+        "In service to Life: our founding principles",
+    )]);
     let istl_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    istl_bar.set_size_request(-1, 34);
+    istl_bar.set_size_request(-1, 40);
     istl_bar.set_halign(gtk::Align::Center);
     istl_bar.append(&istl);
     content.add_bottom_bar(&istl_bar);
